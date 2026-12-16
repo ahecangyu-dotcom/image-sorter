@@ -22,9 +22,6 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    try:
-        from .server import run_server
-    except ImportError:
-        print("Web 服务模块尚未启用（将在阶段 1 实现）。")
-        return 0
+    from .server import run_server
+
     return run_server(port=args.port, open_browser=not args.no_browser, workspace=args.workspace)
