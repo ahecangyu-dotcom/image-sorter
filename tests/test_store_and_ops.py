@@ -1,11 +1,14 @@
 """Tests for WorkspaceStore: categories, classify, rename, delete, edit, duplicate cleanup, undo, and CLI."""
 
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from PIL import Image
 
@@ -143,9 +146,13 @@ class TestStoreAndOps(unittest.TestCase):
         self.assertIn("0001", text)
 
     def test_cli_help(self):
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        env = dict(os.environ)
+        env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        env["PYTHONUTF8"] = "1"
         proc = subprocess.run(
             [sys.executable, "-m", "imagesorter", "--help"],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("ImageSorter", proc.stdout)
