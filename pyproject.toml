@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "image-sorter"
+version = "0.1.0"
+description = "本地离线图片时间线整理与人工逐张分类工具 / Local offline photo timeline organizer and manual sorter"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+dependencies = [
+    "Pillow>=10",
+]
+
+[project.optional-dependencies]
+heif = ["pillow-heif>=0.18"]
+
+[project.scripts]
+image-sorter = "imagesorter.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+imagesorter = ["web/*"]
