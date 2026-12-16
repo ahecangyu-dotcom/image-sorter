@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ImageSorter · 本地图片时间线整理</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header id="topBar">
+  <div class="brand">
+    <strong id="brandTitle">ImageSorter</strong>
+    <span id="wsBadge" class="muted" hidden></span>
+  </div>
+  <nav id="topNav">
+    <button type="button" data-view="home" id="navHome">首页</button>
+    <button type="button" data-view="workspace" id="navWs" hidden>逐张分类 <span id="navUnsorted" class="pill">0</span></button>
+    <button type="button" data-view="gallery" id="navGallery" hidden>全部画廊</button>
+    <button type="button" data-view="report" id="navReport" hidden>整理报告</button>
+    <button type="button" id="undoBtn" hidden disabled>撤销上一步</button>
+  </nav>
+</header>
+
+<div id="dupBanner" class="banner warn" hidden>
+  <span id="dupBannerText"></span>
+  <button type="button" id="dupBannerGo">前往报告清理</button>
+</div>
+
+<!-- 1. Home View -->
+<main id="viewHome" class="container">
+  <section class="hero card">
+    <h1>ImageSorter</h1>
+    <p class="lead">选择装满杂乱图片的源文件夹 → 识别拍摄时间并按时间排序复制到新工作区 → 自定义分类文件夹 → 逐张看图分类，直至完成。</p>
+    <p class="privacy">100% 本地离线运行 · 仅监听 127.0.0.1 · 源文件夹只读不改原件 · 无 AI / 无联网 / 无遥测</p>
+    <div class="row gap">
+      <button type="button" class="primary lg" id="btnNewProject">＋ 新建整理项目</button>
+      <button type="button" class="lg" id="btnOpenWorkspace">打开已有工作区…</button>
+    </div>
+  </section>
+  <section class="card">
+    <h2>最近项目</h2>
+    <div id="recentList" class="recent-list"></div>
+  </section>
+  <footer class="app-footer muted">
+    <span id="appVersion">ImageSorter</span> · MIT License · 本地离线版
+  </footer>
+</main>
+
+<!-- 2. New Project Wizard -->
+<main id="viewWizard" class="container" hidden>
+  <section id="wizStepSetup" class="card">
+    <h2>新建整理项目</h2>
+    <div class="field">
+      <label>1. 选择源文件夹（只读，绝不改动原件）</label>
+      <div class="row">
+        <input id="wizSource" type="text" placeholder="点击右侧按钮选择或直接输入路径">
+        <button type="button" id="wizPickSource">浏览…</button>
+      </div>
+    </div>
+    <div class="field">
+      <label>2. 输出工作区目录（必须为空或新路径，不可与源目录重叠）</label>
+      <div class="row">
+        <input id="wizWorkspace" type="text" placeholder="选择源文件夹后自动生成默认路径">
+        <button type="button" id="wizPickWs">浏览…</button>
+      </div>
+    </div>
+    <div class="field">
+      <label>3. 导入选项</label>
+      <label class="chk"><input type="checkbox" id="optSubfolders" checked> 包含子文件夹（并自动检测第一层已有分类文件夹）</label>
+      <label class="chk"><input type="checkbox" id="optHidden" checked> 忽略隐藏项与常见缓存目录（.thumbnails、.globalTrash、.gs*、__MACOSX、@eaDir 等）</label>
+      <textarea id="optExtraExcludes" rows="2" placeholder="额外排除的目录或文件名（每行一个，可选）"></textarea>
+      <small class="muted">默认支持 JPEG、PNG、WebP、GIF；HEIC 需可选解码器 pillow-heif，未安装时将跳过并在报告中列出。</small>
+    </div>
+    <div class="row end gap">
+      <button type="button" id="wizBackHome">返回首页</button>
+      <button type="button" class="primary" id="wizStartScan">开始扫描</button>
+    </div>
+  </section>
+
+  <section id="wizStepScanning" class="card" hidden>
+    <h2>正在扫描源文件夹…</h2>
+    <p id="scanProgText">准备中…</p>
+    <p id="scanProgPath" class="muted mono"></p>
+    <div class="row end"><button type="button" class="danger" id="wizCancelScan">取消扫描</button></div>
+  </section>
+
+  <section id="wizStepConfirm" class="card" hidden>
+    <h2>扫描结果确认</h2>
+    <p class="muted">确认前尚未创建或写入工作区。请核对以下信息后点击「开始复制」。</p>
+    <div id="confirmStats" class="stats-grid"></div>
+    <div id="confirmDiskWarn" class="banner danger-bg" hidden>目标磁盘可用空间可能不足，请检查工作区路径。</div>
+
+    <div id="confirmCatsBlock" class="sub-card" hidden>
+      <h3>检测到源文件夹第一层已有分类文件夹</h3>
+      <div id="confirmCatsList" class="cat-check-list"></div>
+      <label class="chk"><input type="checkbox" id="optKeepAssign" checked> 保留文件夹内图片的归类（直接放入对应分类，不进待分类；取消勾选则只建空分类）</label>
+      <div id="confirmCatsRejected" class="muted small"></div>
+    </div>
+
+    <div id="confirmDupBlock" class="sub-card">
+      <h3>完全重复图片检测（SHA256 相同）</h3>
+      <p id="confirmDupMsg"></p>
+      <div id="confirmDupChoices" hidden>
+        <label class="chk"><input type="radio" name="dupMode" value="keep_one" checked> <strong>只保留一份（推荐）</strong>：每组只复制拍摄时间最早的一张，其余跳过不复制（源文件保留在原处）</label>
+        <label class="chk"><input type="radio" name="dupMode" value="keep_all"> 全部导入，稍后在报告页手动清理</label>
+      </div>
+    </div>
+
+    <div id="confirmIssues" class="muted small"></div>
+    <div class="row end gap">
+      <button type="button" id="wizBackSetup">返回修改</button>
+      <button type="button" class="primary" id="wizStartCopy">开始复制</button>
+    </div>
+  </section>
+
+  <section id="wizStepCopying" class="card" hidden>
+    <h2>正在复制图片到工作区…</h2>
+    <p id="copyProgText">准备中…</p>
+    <p id="copyProgPath" class="muted mono"></p>
+    <div class="row end"><button type="button" class="danger" id="wizCancelCopy">取消并清理工作区</button></div>
+  </section>
+
+  <section id="wizStepDone" class="card" hidden>
+    <h2>导入完成</h2>
+    <div id="doneSummary" class="stats-grid"></div>
+    <div id="doneDupHint" class="banner warn" hidden></div>
+    <div class="row end gap">
+      <button type="button" id="wizGoReport">查看导入报告</button>
+      <button type="button" class="primary" id="wizGoWorkspace">开始逐张分类</button>
+    </div>
+  </section>
+</main>
+
+<!-- 3. Workspace Sorter -->
+<main id="viewWorkspace" class="ws-layout" hidden>
+  <aside class="sidebar card">
+    <div class="row between">
+      <h3>分类目录</h3>
+      <button type="button" class="sm" id="btnSideAddCat">＋ 新建</button>
+    </div>
+    <div id="sideUnsorted" class="side-item active"><span>待分类</span><span class="pill" id="sideUnsortedCnt">0</span></div>
+    <div id="sideCatList"></div>
+    <hr>
+    <div class="muted small">源目录（只读）：<div id="wsSourcePath" class="mono wrap-any"></div></div>
+  </aside>
+
+  <section class="sorter-main">
+    <div id="sorterEmpty" class="card center" hidden>
+      <h2>待分类已清空</h2>
+      <p class="muted">所有图片都已完成分类，你可以前往全部画廊浏览或查看整理报告。</p>
+      <div class="row center gap">
+        <button type="button" id="emptyGoGallery">查看全部画廊</button>
+        <button type="button" class="primary" id="emptyGoReport">查看整理报告</button>
+      </div>
+    </div>
+
+    <div id="sorterGrid" class="sorter-grid" hidden>
+      <div class="preview-col">
+        <div class="stage-box">
+          <a id="sortOpenFull" target="_blank" rel="noopener" title="新标签页打开原图"><img id="sortPic" alt="图片预览"></a>
+        </div>
+        <div class="row center gap nav-row">
+          <button type="button" id="btnPrev">← 上一张</button>
+          <span id="sortCounter" class="mono">0 / 0</span>
+          <button type="button" id="btnNext">下一张 →</button>
+        </div>
+      </div>
+
+      <article class="card info-col">
+        <div class="row between">
+          <strong id="sortId" class="mono id-tag">#0000</strong>
+          <span id="sortFmt" class="pill"></span>
+        </div>
+        <h2 id="sortDisplayName" class="wrap-any"></h2>
+        <small id="sortOrigName" class="muted block"></small>
+        <div id="sortMeta" class="muted small"></div>
+        <div class="row gap mt">
+          <input id="sortRenameInput" maxlength="60" placeholder="输入新描述名（留空恢复原名）">
+          <button type="button" id="btnSortRename">改名</button>
+          <button type="button" id="btnSortEdit">编辑</button>
+        </div>
+        <hr>
+        <div id="sortChoices" class="choices-grid"></div>
+        <button type="button" class="danger full mt" id="btnSortDelete">删除这张（移入回收站）</button>
+      </article>
+    </div>
+  </section>
+</main>
+
+<!-- 4. Gallery View -->
+<main id="viewGallery" class="container" hidden>
+  <section class="card filter-bar row wrap gap">
+    <select id="galCat"><option value="__all__">全部分类</option><option value="">待分类</option></select>
+    <input type="search" id="galQuery" placeholder="搜索 ID、原文件名或显示名">
+    <select id="galSort">
+      <option value="time_asc">拍摄时间升序</option>
+      <option value="time_desc">拍摄时间降序</option>
+    </select>
+    <span id="galCount" class="muted">0 张</span>
+  </section>
+  <div id="galGrid" class="gal-grid"></div>
+  <div id="galPager" class="row center gap mt">
+    <button type="button" id="galPrev">上一页</button>
+    <span id="galPageInfo" class="mono">1 / 1</span>
+    <button type="button" id="galNext">下一页</button>
+  </div>
+</main>
+
+<!-- 5. Report View -->
+<main id="viewReport" class="container" hidden>
+  <section class="card">
+    <div class="row between">
+      <h2>整理报告</h2>
+      <a id="btnExportCsv" class="btn primary" href="/api/report/export.csv" download="imagesorter_report.csv">导出 CSV 报告</a>
+    </div>
+    <div id="repStats" class="stats-grid"></div>
+    <div class="two-col mt">
+      <div><h3>各分类统计</h3><div id="repCats"></div></div>
+      <div><h3>时间来源与可信度</h3><div id="repTime"></div></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="row between">
+      <h3>完全重复图片清理</h3>
+      <button type="button" class="danger" id="btnCleanAllDups" hidden>一键清理全部重复组</button>
+    </div>
+    <div id="repDups"></div>
+  </section>
+
+  <section class="card">
+    <h3>导入跳过与错误记录</h3>
+    <div id="repImportIssues" class="muted small"></div>
+  </section>
+</main>
+
+<!-- Modals -->
+<dialog id="dirDlg">
+  <h3 id="dirTitle">选择文件夹</h3>
+  <div class="row gap">
+    <input id="dirPathInput" type="text" placeholder="输入目录路径">
+    <button type="button" id="dirGoBtn">前往</button>
+    <button type="button" id="dirUpBtn">上一级</button>
+  </div>
+  <div id="dirDrives" class="row wrap gap mt-sm"></div>
+  <div id="dirList" class="dir-list mt-sm"></div>
+  <div id="dirErr" class="err" hidden></div>
+  <div class="row end gap mt">
+    <button type="button" id="dirCancel">取消</button>
+    <button type="button" class="primary" id="dirSelect">选择当前目录</button>
+  </div>
+</dialog>
+
+<dialog id="detailDlg" class="wide-dlg">
+  <div class="row between">
+    <h3 id="detTitle">#0000</h3>
+    <button type="button" id="detClose">关闭</button>
+  </div>
+  <div class="det-grid">
+    <div class="stage-box"><a id="detOpenFull" target="_blank" rel="noopener"><img id="detPic" alt="详情预览"></a></div>
+    <div>
+      <div id="detMeta" class="muted small"></div>
+      <div class="field mt">
+        <label>更改分类</label>
+        <div class="row gap">
+          <select id="detCatSelect"></select>
+          <button type="button" class="primary" id="detMoveBtn">移动</button>
+        </div>
+      </div>
+      <div class="field">
+        <label>改名</label>
+        <div class="row gap">
+          <input id="detRenameInput" maxlength="60">
+          <button type="button" id="detRenameBtn">改名</button>
+        </div>
+      </div>
+      <div class="row gap mt">
+        <button type="button" id="detEditBtn">编辑图片</button>
+        <button type="button" class="danger" id="detDeleteBtn">删除</button>
+      </div>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="editDlg" class="wide-dlg">
+  <h3 id="editTitle">编辑图片</h3>
+  <div id="editStage">
+    <canvas id="editCanvas"></canvas>
+    <div id="editLoupeWrap" hidden>
+      <canvas id="editLoupe"></canvas>
+      <div id="editLoupeTag"></div>
+    </div>
+  </div>
+  <div id="editTools" class="row wrap gap mt-sm">
+    <button type="button" id="edRotL">↺ 左转90°</button>
+    <button type="button" id="edRotR">↻ 右转90°</button>
+    <button type="button" id="edFlipH">⇄ 水平镜像</button>
+    <button type="button" id="edFlipV">⇅ 垂直翻转</button>
+    <button type="button" id="edClearCrop">清除裁剪</button>
+    <button type="button" id="edReset">重置</button>
+    <span id="editInfo" class="muted small ml-auto"></span>
+  </div>
+  <div id="editErr" class="err" hidden></div>
+  <div id="editConfirmBar" class="banner warn" hidden>
+    <span id="editConfirmText"></span>
+    <div class="row gap">
+      <button type="button" id="editConfirmBack">返回修改</button>
+      <button type="button" class="primary" id="editConfirmOk">确认覆盖</button>
+    </div>
+  </div>
+  <div id="editActions" class="row end gap mt">
+    <button type="button" id="editCancel">取消</button>
+    <button type="button" class="primary" id="editSave">保存并覆盖</button>
+  </div>
+</dialog>
+
+<dialog id="confirmDlg">
+  <p id="confirmMsg"></p>
+  <div class="row end gap mt">
+    <button type="button" id="confirmCancel">取消</button>
+    <button type="button" class="primary" id="confirmOk">确认</button>
+  </div>
+</dialog>
+
+<dialog id="promptDlg">
+  <h3 id="promptTitle">输入</h3>
+  <input id="promptInput" maxlength="24">
+  <small id="promptHint" class="muted block mt-sm"></small>
+  <div id="promptErr" class="err" hidden></div>
+  <div class="row end gap mt">
+    <button type="button" id="promptCancel">取消</button>
+    <button type="button" class="primary" id="promptOk">确认</button>
+  </div>
+</dialog>
+
+<div id="toast" role="status" hidden></div>
+<script src="/app.js"></script>
+</body>
+</html>

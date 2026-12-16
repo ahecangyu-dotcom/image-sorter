@@ -1,0 +1,418 @@
+"""Local-only HTTP server and REST API for ImageSorter."""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+import uuid
+import webbrowser
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import resources
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
+
+from . import __version__
+from .fs import (
+    add_recent,
+    list_directories,
+    load_recent,
+    remove_recent,
+    require,
+)
+from .scanner import ScanResult, execute_import, scan_source
+from .store import WorkspaceStore
+
+MAX_BODY_BYTES = 64 * 1024
+
+
+@dataclass
+class ImportJob:
+    job_id: str
+    source_dir: Path
+    workspace_dir: Path
+    options: dict[str, Any]
+    phase: str = "scanning"  # scanning | awaiting_confirm | copying | done | cancelled | error
+    progress: dict[str, Any] = field(default_factory=dict)
+    scan_result: ScanResult | None = None
+    import_report: dict[str, Any] | None = None
+    error: str = ""
+    started_at: float = field(default_factory=time.monotonic)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "job_id": self.job_id,
+            "phase": self.phase,
+            "progress": self.progress,
+            "elapsed_sec": round(time.monotonic() - self.started_at, 1),
+            "scan_summary": self.scan_result.summary() if self.scan_result else None,
+            "import_report": self.import_report,
+            "error": self.error,
+        }
+
+
+class AppContext:
+    def __init__(self, workspace: Path | None = None) -> None:
+        self.lock = threading.RLock()
+        self.store: WorkspaceStore | None = None
+        self.jobs: dict[str, ImportJob] = {}
+        if workspace:
+            self.open_workspace(workspace)
+
+    def open_workspace(self, path: Path) -> dict[str, Any]:
+        with self.lock:
+            new_store = WorkspaceStore(path)
+            if self.store is not None:
+                self.store.close()
+            self.store = new_store
+            st = self.store.state()
+            try:
+                add_recent(self.store.root, st["name"], st["total_active"])
+            except Exception:
+                pass
+            return st
+
+    def close(self) -> None:
+        with self.lock:
+            if self.store is not None:
+                self.store.close()
+                self.store = None
+
+    def require_store(self) -> WorkspaceStore:
+        require(self.store is not None, "当前未打开任何工作区，请先从首页新建或打开工作区")
+        return self.store
+
+    def start_scan_job(self, source_dir: str, workspace_dir: str, options: dict[str, Any] | None = None) -> ImportJob:
+        require(isinstance(source_dir, str) and source_dir.strip(), "请选择源文件夹")
+        require(isinstance(workspace_dir, str) and workspace_dir.strip(), "请指定输出工作区路径")
+        src = Path(source_dir.strip())
+        ws = Path(workspace_dir.strip())
+        job_id = uuid.uuid4().hex[:12]
+        job = ImportJob(job_id=job_id, source_dir=src, workspace_dir=ws, options=options or {})
+        with self.lock:
+            self.jobs[job_id] = job
+
+        def _worker() -> None:
+            try:
+                res = scan_source(
+                    src, ws, job.options,
+                    progress_cb=lambda p: setattr(job, "progress", p),
+                    cancel_event=job.cancel_event,
+                )
+                job.scan_result = res
+                job.phase = "awaiting_confirm"
+            except InterruptedError:
+                job.phase = "cancelled"
+            except Exception as exc:
+                job.error = str(exc) or "扫描失败"
+                job.phase = "error"
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return job
+
+    def confirm_copy_job(self, job_id: str, confirm_opts: dict[str, Any]) -> ImportJob:
+        with self.lock:
+            job = self.jobs.get(job_id)
+            require(job is not None, "找不到该导入任务")
+            require(job.phase == "awaiting_confirm" and job.scan_result is not None, "当前任务状态不支持开始复制")
+            job.phase = "copying"
+            job.started_at = time.monotonic()
+
+        def _worker() -> None:
+            try:
+                rep = execute_import(
+                    job.scan_result,  # type: ignore[arg-type]
+                    confirm_opts,
+                    progress_cb=lambda p: setattr(job, "progress", p),
+                    cancel_event=job.cancel_event,
+                )
+                job.import_report = rep
+                self.open_workspace(job.workspace_dir)
+                job.phase = "done"
+            except InterruptedError:
+                job.phase = "cancelled"
+            except Exception as exc:
+                job.error = str(exc) or "复制失败"
+                job.phase = "error"
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return job
+
+    def cancel_job(self, job_id: str) -> ImportJob:
+        with self.lock:
+            job = self.jobs.get(job_id)
+            require(job is not None, "找不到该导入任务")
+            job.cancel_event.set()
+            if job.phase == "awaiting_confirm":
+                job.phase = "cancelled"
+            return job
+
+
+def _read_web_asset(name: str) -> tuple[bytes, str]:
+    mime = {
+        ".html": "text/html; charset=utf-8",
+        ".css": "text/css; charset=utf-8",
+        ".js": "text/javascript; charset=utf-8",
+        ".svg": "image/svg+xml",
+    }.get(Path(name).suffix.lower(), "application/octet-stream")
+    data = resources.files("imagesorter.web").joinpath(name).read_bytes()
+    return data, mime
+
+
+def _json_bytes(obj: Any) -> bytes:
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+
+class ImageSorterHandler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: Any) -> None:
+        # Quiet logging in tests / normal operation
+        pass
+
+    def _send(self, code: int, data: bytes, mime: str, extra_headers: dict[str, str] | None = None) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'",
+        )
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        if data:
+            self.wfile.write(data)
+
+    def _read_json(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0"))
+        require(0 <= length <= MAX_BODY_BYTES, "请求体过大或格式错误")
+        if length == 0:
+            return {}
+        require(self.headers.get_content_type() == "application/json", "请求必须为 application/json")
+        raw = self.rfile.read(length)
+        parsed = json.loads(raw.decode("utf-8"))
+        require(isinstance(parsed, dict), "JSON 参数必须为对象")
+        return parsed
+
+    def _check_local_security(self) -> None:
+        host = f"127.0.0.1:{self.server.server_port}"
+        require(self.client_address[0] == "127.0.0.1" and self.headers.get("Host") == host, "只允许本机访问")
+        origin = self.headers.get("Origin")
+        if origin is not None:
+            require(origin == f"http://{host}", "拒绝跨站请求")
+        sfs = self.headers.get("Sec-Fetch-Site")
+        if sfs is not None:
+            require(sfs in ("none", "same-origin"), "拒绝跨站请求")
+
+    def _dispatch(self) -> None:
+        ctx: AppContext = self.server.ctx  # type: ignore[attr-defined]
+        try:
+            self._check_local_security()
+            parsed = urlparse(self.path)
+            raw_path = parsed.path
+            require(raw_path.startswith("/") and not raw_path.startswith("//"), "无效地址")
+            key = unquote(raw_path[1:], errors="strict")
+            require("\\" not in key and ".." not in key.split("/"), "非法路径")
+            qs = parse_qs(parsed.query, keep_blank_values=True)
+            method = self.command
+
+            # Static frontend routes
+            if method == "GET" and key in ("", "index.html", "workspace", "gallery", "report", "wizard"):
+                data, mime = _read_web_asset("index.html")
+                return self._send(200, data, mime)
+            if method == "GET" and key in ("app.js", "style.css"):
+                data, mime = _read_web_asset(key)
+                return self._send(200, data, mime)
+            if method == "GET" and key == "favicon.ico":
+                return self._send(204, b"", "image/x-icon")
+
+            # System / Workspace / Import APIs
+            if method == "GET" and key == "api/state":
+                with ctx.lock:
+                    if ctx.store is None:
+                        return self._send(200, _json_bytes({
+                            "app_version": __version__,
+                            "has_workspace": False,
+                            "workspace": None,
+                        }), "application/json")
+                    st = ctx.store.state()
+                    st["app_version"] = __version__
+                    st["has_workspace"] = True
+                    return self._send(200, _json_bytes(st), "application/json")
+
+            if method == "GET" and key == "api/recent":
+                return self._send(200, _json_bytes({"items": load_recent()}), "application/json")
+
+            if method == "POST" and key == "api/recent/remove":
+                body = self._read_json()
+                remove_recent(str(body.get("path", "")))
+                return self._send(200, _json_bytes({"ok": True}), "application/json")
+
+            if method == "GET" and key == "api/fs/list":
+                p = qs.get("path", [""])[0]
+                return self._send(200, _json_bytes(list_directories(p or None)), "application/json")
+
+            if method == "POST" and key == "api/workspace/open":
+                body = self._read_json()
+                p = body.get("path")
+                require(isinstance(p, str) and p.strip(), "请指定工作区路径")
+                st = ctx.open_workspace(Path(p.strip()))
+                return self._send(200, _json_bytes(st), "application/json")
+
+            if method == "POST" and key == "api/import":
+                body = self._read_json()
+                job = ctx.start_scan_job(
+                    body.get("source_dir", ""),
+                    body.get("workspace_dir", ""),
+                    body.get("options") if isinstance(body.get("options"), dict) else {},
+                )
+                return self._send(200, _json_bytes({"job_id": job.job_id}), "application/json")
+
+            m = re.fullmatch(r"api/jobs/([a-f0-9]+)", key)
+            if method == "GET" and m:
+                job = ctx.jobs.get(m.group(1))
+                require(job is not None, "找不到该导入任务")
+                return self._send(200, _json_bytes(job.to_dict()), "application/json")
+
+            m = re.fullmatch(r"api/jobs/([a-f0-9]+)/confirm", key)
+            if method == "POST" and m:
+                body = self._read_json()
+                job = ctx.confirm_copy_job(m.group(1), body)
+                return self._send(200, _json_bytes(job.to_dict()), "application/json")
+
+            m = re.fullmatch(r"api/jobs/([a-f0-9]+)/cancel", key)
+            if method == "POST" and m:
+                job = ctx.cancel_job(m.group(1))
+                return self._send(200, _json_bytes(job.to_dict()), "application/json")
+
+            # Workspace-scoped APIs
+            store = ctx.require_store()
+
+            if method == "POST" and key == "api/categories":
+                body = self._read_json()
+                res = store.create_category(body.get("name", ""), version=body.get("version"))
+                return self._send(200, _json_bytes(res), "application/json")
+
+            m = re.fullmatch(r"api/categories/(.+)", key)
+            if m and method == "PATCH":
+                body = self._read_json()
+                res = store.rename_category(m.group(1), body.get("name", ""), version=body.get("version"))
+                return self._send(200, _json_bytes(res), "application/json")
+            if m and method == "DELETE":
+                body = self._read_json()
+                ver = body.get("version") or qs.get("version", [None])[0]
+                res = store.delete_category(m.group(1), version=ver)
+                return self._send(200, _json_bytes(res), "application/json")
+
+            if method == "GET" and key == "api/items":
+                cat_param = qs.get("category", [None])[0]
+                status = qs.get("status", ["active"])[0]
+                q = qs.get("q", [""])[0]
+                sort = qs.get("sort", ["time_asc"])[0]
+                page = int(qs.get("page", ["1"])[0])
+                page_size = int(qs.get("page_size", ["60"])[0])
+                res = store.list_items(category=cat_param, status=status, q=q, sort=sort, page=page, page_size=page_size)
+                return self._send(200, _json_bytes(res), "application/json")
+
+            m = re.fullmatch(r"api/items/(\d+)", key)
+            if method == "GET" and m:
+                return self._send(200, _json_bytes(store.get_item(int(m.group(1)))), "application/json")
+
+            m = re.fullmatch(r"api/items/(\d+)/(thumb|preview|full)", key)
+            if method == "GET" and m:
+                item_id, kind = int(m.group(1)), m.group(2)
+                if kind == "thumb":
+                    p = store.ensure_thumb(item_id)
+                    return self._send(200, p.read_bytes(), "image/jpeg")
+                if kind == "preview":
+                    p = store.ensure_preview(item_id)
+                    return self._send(200, p.read_bytes(), "image/jpeg")
+                p, mime = store.full_image_path(item_id)
+                return self._send(200, p.read_bytes(), mime)
+
+            m = re.fullmatch(r"api/items/(\d+)/(classify|rename|delete|edit)", key)
+            if method == "POST" and m:
+                item_id, action = int(m.group(1)), m.group(2)
+                body = self._read_json()
+                ver = body.get("version")
+                if action == "classify":
+                    res = store.classify(item_id, body.get("category", ""), version=ver)
+                elif action == "rename":
+                    res = store.rename_item(item_id, body.get("name", ""), version=ver)
+                elif action == "delete":
+                    res = store.delete_item(item_id, version=ver)
+                else:
+                    res = store.edit_item(item_id, body.get("ops"), version=ver)
+                return self._send(200, _json_bytes(res), "application/json")
+
+            if method == "POST" and key == "api/undo":
+                body = self._read_json()
+                res = store.undo(version=body.get("version"))
+                return self._send(200, _json_bytes(res), "application/json")
+
+            if method == "POST" and key == "api/duplicates/cleanup":
+                body = self._read_json()
+                res = store.cleanup_duplicates(group=body.get("group"), version=body.get("version"))
+                return self._send(200, _json_bytes(res), "application/json")
+
+            if method == "GET" and key == "api/report":
+                return self._send(200, _json_bytes(store.get_report()), "application/json")
+
+            if method == "GET" and key == "api/report/export.csv":
+                csv_bytes = store.export_csv()
+                return self._send(
+                    200,
+                    csv_bytes,
+                    "text/csv; charset=utf-8",
+                    {"Content-Disposition": 'attachment; filename="imagesorter_report.csv"'},
+                )
+
+            return self._send(404, _json_bytes({"error": "接口不存在"}), "application/json")
+        except ValueError as exc:
+            return self._send(400, _json_bytes({"error": str(exc)}), "application/json")
+        except Exception as exc:
+            return self._send(500, _json_bytes({"error": str(exc) or "服务器内部错误"}), "application/json")
+
+    do_GET = do_POST = do_PATCH = do_DELETE = _dispatch
+
+
+class LocalHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = False
+    daemon_threads = True
+
+
+def create_server(port: int = 8765, workspace: Path | None = None) -> tuple[LocalHTTPServer, int]:
+    ctx = AppContext(workspace=workspace)
+    ports = [0] if port == 0 else list(range(port, port + 20))
+    for p in ports:
+        try:
+            srv = LocalHTTPServer(("127.0.0.1", p), ImageSorterHandler)
+            srv.ctx = ctx  # type: ignore[attr-defined]
+            return srv, srv.server_port
+        except OSError:
+            continue
+    ctx.close()
+    raise RuntimeError("没有可用的本机端口")
+
+
+def run_server(port: int = 8765, open_browser: bool = True, workspace: Path | None = None) -> int:
+    srv, actual_port = create_server(port=port, workspace=workspace)
+    url = f"http://127.0.0.1:{actual_port}/"
+    print(f"ImageSorter v{__version__} running at {url}", flush=True)
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+        srv.ctx.close()  # type: ignore[attr-defined]
+    return 0
