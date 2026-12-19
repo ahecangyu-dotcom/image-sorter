@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import __version__
+from .folder_dialog import FolderDialog
 from .fs import (
     add_recent,
     list_directories,
@@ -58,10 +59,43 @@ class ImportJob:
 class AppContext:
     def __init__(self, workspace: Path | None = None) -> None:
         self.lock = threading.RLock()
+        self.dialog = FolderDialog()
+        self.dialog_lock = threading.Lock()
+        self.auto_close = False
+        self.clients = {}
+        self.empty_since = None  # No countdown until the last registered client leaves.
+        self.active_requests = 0
+        self.stopping = False
         self.store: WorkspaceStore | None = None
         self.jobs: dict[str, ImportJob] = {}
         if workspace:
             self.open_workspace(workspace)
+
+    def client_event(self, action, client_id):
+        require(isinstance(client_id, str) and re.fullmatch(r"[a-zA-Z0-9_-]{8,64}", client_id),
+                "无效的页面标识")
+        with self.lock:
+            if action == "bye":
+                if self.clients.pop(client_id, None) is not None and not self.clients:
+                    self.empty_since = time.monotonic()
+            else:
+                self.clients[client_id] = time.monotonic()
+                self.empty_since = None
+
+    def ready_to_stop(self, grace, stale):
+        with self.lock:
+            now = time.monotonic()
+            for key, seen in list(self.clients.items()):
+                if now - seen >= stale:
+                    del self.clients[key]
+                    if not self.clients:
+                        self.empty_since = now
+            if (not self.auto_close or self.empty_since is None or now - self.empty_since < grace
+                    or self.active_requests or any(j.phase in ("scanning", "copying")
+                                                   for j in self.jobs.values())):
+                return False
+            self.stopping = True
+            return True
 
     def open_workspace(self, path: Path) -> dict[str, Any]:
         with self.lock:
@@ -77,6 +111,7 @@ class AppContext:
             return st
 
     def close(self) -> None:
+        self.dialog.close()
         with self.lock:
             if self.store is not None:
                 self.store.close()
@@ -190,12 +225,13 @@ class ImageSorterHandler(BaseHTTPRequestHandler):
         if data:
             self.wfile.write(data)
 
-    def _read_json(self) -> dict[str, Any]:
+    def _read_json(self, *, beacon=False) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0"))
         require(0 <= length <= MAX_BODY_BYTES, "请求体过大或格式错误")
         if length == 0:
             return {}
-        require(self.headers.get_content_type() == "application/json", "请求必须为 application/json")
+        mime = self.headers.get_content_type()
+        require(mime == "application/json" or (beacon and mime == "text/plain"), "请求必须为 application/json")
         raw = self.rfile.read(length)
         parsed = json.loads(raw.decode("utf-8"))
         require(isinstance(parsed, dict), "JSON 参数必须为对象")
@@ -213,6 +249,7 @@ class ImageSorterHandler(BaseHTTPRequestHandler):
 
     def _dispatch(self) -> None:
         ctx: AppContext = self.server.ctx  # type: ignore[attr-defined]
+        tracked = False
         try:
             self._check_local_security()
             parsed = urlparse(self.path)
@@ -222,6 +259,38 @@ class ImageSorterHandler(BaseHTTPRequestHandler):
             require("\\" not in key and ".." not in key.split("/"), "非法路径")
             qs = parse_qs(parsed.query, keep_blank_values=True)
             method = self.command
+
+            if method == "POST" and key == "api/fs/pick-folder":
+                require(self.headers.get_content_type() == "application/json", "请求必须为 application/json")
+                body = self._read_json()
+                title = body.get("title", "选择文件夹")
+                initial = body.get("initial_path", "")
+                require(isinstance(title, str) and 0 < len(title) <= 60 and "\0" not in title,
+                        "标题应为 1–60 个字符")
+                require(isinstance(initial, str) and "\0" not in initial, "起始目录格式错误")
+                if not ctx.dialog_lock.acquire(blocking=False):
+                    return self._send(409, _json_bytes({"error": "已有文件夹选择窗口，请先关闭"}), "application/json")
+                try:
+                    try:
+                        exists = initial and Path(initial).is_dir()
+                    except OSError:
+                        exists = False
+                    result = ctx.dialog.pick_folder(title, initial if exists else str(Path.home()))
+                finally:
+                    ctx.dialog_lock.release()
+                return self._send(200, _json_bytes(result), "application/json")
+
+            # Reserve the entire operation before shutdown can commit, including cache writes.
+            with ctx.lock:
+                require(not ctx.stopping, "服务正在关闭")
+                ctx.active_requests += 1
+                tracked = True
+
+            if method == "POST" and key in ("api/client/register", "api/client/heartbeat", "api/client/bye"):
+                action = key.split("/")[-1]
+                body = self._read_json(beacon=action == "bye")
+                ctx.client_event(action, body.get("client_id"))
+                return self._send(200, _json_bytes({"ok": True, "auto_close": ctx.auto_close}), "application/json")
 
             # Static frontend routes
             if method == "GET" and key in ("", "index.html", "workspace", "gallery", "report", "wizard"):
@@ -380,6 +449,11 @@ class ImageSorterHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             return self._send(500, _json_bytes({"error": str(exc) or "服务器内部错误"}), "application/json")
 
+        finally:
+            if tracked:
+                with ctx.lock:
+                    ctx.active_requests -= 1
+
     do_GET = do_POST = do_PATCH = do_DELETE = _dispatch
 
 
@@ -402,17 +476,30 @@ def create_server(port: int = 8765, workspace: Path | None = None) -> tuple[Loca
     raise RuntimeError("没有可用的本机端口")
 
 
-def run_server(port: int = 8765, open_browser: bool = True, workspace: Path | None = None) -> int:
+def run_server(port: int = 8765, open_browser: bool = True, workspace: Path | None = None,
+               *, auto_close=True, auto_close_grace=5.0, client_stale=180.0) -> int:
     srv, actual_port = create_server(port=port, workspace=workspace)
     url = f"http://127.0.0.1:{actual_port}/"
     print(f"ImageSorter v{__version__} running at {url}", flush=True)
     if open_browser:
         webbrowser.open(url)
+    srv.ctx.auto_close = auto_close
+    finished = threading.Event()
+
+    def monitor():
+        while not finished.wait(0.1):
+            if srv.ctx.ready_to_stop(auto_close_grace, client_stale):
+                srv.shutdown()
+                return
+
+    if auto_close:
+        threading.Thread(target=monitor, daemon=True).start()
     try:
-        srv.serve_forever()
+        srv.serve_forever(poll_interval=0.1)
     except KeyboardInterrupt:
         pass
     finally:
+        finished.set()
         srv.server_close()
         srv.ctx.close()  # type: ignore[attr-defined]
     return 0

@@ -45,7 +45,7 @@ async function api(path, opts = {}) {
   }
   const resp = await fetch(path, fetchOpts);
   const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error(data.error || `请求失败 (${resp.status})`);
+  if (!resp.ok) throw Object.assign(new Error(data.error || `请求失败 (${resp.status})`), {status: resp.status});
   return data;
 }
 
@@ -90,6 +90,26 @@ function showPrompt(title, defaultVal = '', hint = '') {
 let dirPickerCb = null;
 let dirCurrentPath = '';
 let dirRequireWs = false;
+
+async function pickFolder(button, title, initialPath, requireWs, onSelect) {
+  const label = button.textContent;
+  button.disabled = true;
+  button.textContent = '正在等待选择文件夹…';
+  let result;
+  try {
+    result = await api('/api/fs/pick-folder', {body: {title, initial_path: initialPath}});
+    if (result.cancelled) return;
+    if (!result.path) throw new Error(result.error || '无法打开系统窗口');
+  } catch (e) {
+    if (e.status === 409) return toast(e.message, true);
+    toast(e.message + '，已改用页面内目录浏览', true);
+    return openDirPicker(title, initialPath, requireWs, onSelect);
+  } finally {
+    button.disabled = false;
+    button.textContent = label;
+  }
+  await onSelect(result.path);
+}
 
 async function openDirPicker(title, initialPath, requireWs, onSelect) {
   dirPickerCb = onSelect;
@@ -280,7 +300,7 @@ $('btnNewProject').onclick = () => {
   switchView('wizard');
 };
 $('btnOpenWorkspace').onclick = () => {
-  openDirPicker('打开已有工作区（需包含 .imagesorter/project.json）', '', true, async (path) => {
+  pickFolder($('btnOpenWorkspace'), '打开已有工作区', '', true, async (path) => {
     try {
       await api('/api/workspace/open', { body: { path } });
       await switchView('workspace');
@@ -307,11 +327,11 @@ function defaultWorkspaceFor(srcPath) {
   return `${parent}${sep}${name}-整理结果-${stamp}`;
 }
 
-$('wizPickSource').onclick = () => openDirPicker('选择源文件夹（只读）', $('wizSource').value.trim(), false, (p) => {
+$('wizPickSource').onclick = () => pickFolder($('wizPickSource'), '选择源文件夹', $('wizSource').value.trim(), false, (p) => {
   $('wizSource').value = p;
   if (!$('wizWorkspace').value.trim()) $('wizWorkspace').value = defaultWorkspaceFor(p);
 });
-$('wizPickWs').onclick = () => openDirPicker('选择输出工作区空目录', $('wizWorkspace').value.trim(), false, (p) => {
+$('wizPickWs').onclick = () => pickFolder($('wizPickWs'), '选择输出工作区空目录', $('wizWorkspace').value.trim(), false, (p) => {
   $('wizWorkspace').value = p;
 });
 $('wizBackHome').onclick = () => switchView('home');
@@ -1055,7 +1075,29 @@ $('editConfirmOk').onclick = async () => {
 };
 
 // --- Bootstrap ---
+function trackPage() {
+  let timer;
+  let body;
+  function register() {
+    const client_id = window.crypto?.randomUUID?.() || Date.now() + '-' + Math.random().toString(36).slice(2);
+    body = {client_id};
+    api('/api/client/register', {body}).catch(() => {});
+    timer = setInterval(() => api('/api/client/heartbeat', {body}).catch(() => {}), 5000);
+  }
+  window.addEventListener('pagehide', () => {
+    clearInterval(timer);
+    const url = '/api/client/bye';
+    const blob = new Blob([JSON.stringify(body)], {type: 'application/json'});
+    if (!navigator.sendBeacon?.(url, blob)) {
+      fetch(url, {method: 'POST', body: blob, keepalive: true}).catch(() => {});
+    }
+  });
+  window.addEventListener('pageshow', e => { if (e.persisted) register(); });
+  register();
+}
+
 (async function init() {
+  trackPage();
   try {
     await refreshState();
     await switchView(app.state.has_workspace ? 'workspace' : 'home');

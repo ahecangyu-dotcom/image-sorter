@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -17,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from PIL import Image
 
 from imagesorter.scanner import execute_import, scan_source
-from imagesorter.server import create_server
+from imagesorter.server import AppContext, ImportJob, create_server, run_server
 
 
 def _make_img(path: Path, color=(40, 120, 90), size=(32, 24), fmt="PNG"):
@@ -54,6 +55,85 @@ class TestServerAPI(unittest.TestCase):
         conn.close()
         self.assertEqual(resp.status, expect, (method, path, resp.status, data[:300]))
         return json.loads(data) if ct.startswith("application/json") else data
+
+    @patch("imagesorter.server.FolderDialog.pick_folder")
+    def test_picker(self, picker):
+        url = "/api/fs/pick-folder"
+        folder = self.tmp / "中文 (测试)"
+        folder.mkdir()
+        for headers in ({"Host": "bad"}, {"Origin": "http://bad"}, {"Sec-Fetch-Site": "cross-site"},
+                        {"Content-Type": "text/plain"}):
+            self.req("POST", url, {}, headers, expect=400)
+        for body in ({"title": 1}, {"title": "x"*61}, {"initial_path": []}, {"title": "x"*66000}):
+            self.req("POST", url, body, expect=400)
+        picker.assert_not_called()
+        picker.return_value = {"path": str(folder)}
+        self.assertEqual(self.req("POST", url, {"initial_path": str(folder)}), picker.return_value)
+        picker.assert_called_with("选择文件夹", str(folder))
+        for result in ({"cancelled": True}, {"unsupported": True, "error": "无桌面"}):
+            picker.return_value = result
+            self.assertEqual(self.req("POST", url, {"initial_path": str(folder / "missing")}), result)
+            picker.assert_called_with("选择文件夹", str(Path.home()))
+
+    @patch("imagesorter.folder_dialog.subprocess.Popen")
+    def test_picker_failure_and_timeout(self, popen):
+        from subprocess import TimeoutExpired
+        url = "/api/fs/pick-folder"
+        popen.side_effect = OSError()
+        self.assertTrue(self.req("POST", url, {})["unsupported"])
+        popen.side_effect = None
+        proc = popen.return_value.__enter__.return_value
+        proc.communicate.side_effect = [TimeoutExpired("picker", 600), ("", None)]
+        self.assertTrue(self.req("POST", url, {})["unsupported"])
+        proc.kill.assert_called_once()
+        self.assertFalse(self.srv.ctx.dialog_lock.locked())
+
+    def test_picker_busy(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def wait(*args):
+            entered.set()
+            release.wait(5)
+            return {"cancelled": True}
+
+        url = "/api/fs/pick-folder"
+        with patch("imagesorter.server.FolderDialog.pick_folder", wait):
+            thread = threading.Thread(target=self.req, args=("POST", url, {}))
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                self.req("GET", "/api/state")
+                self.req("POST", url, {}, expect=409)
+            finally:
+                release.set()
+                thread.join()
+        self.assertFalse(self.srv.ctx.dialog_lock.locked())
+
+    def test_client_api(self):
+        body = {"client_id": "test_1234"}
+        self.req("POST", "/api/client/register", {"client_id": "!"}, expect=400)
+        plain = {"Content-Type": "text/plain"}
+        self.req("POST", "/api/client/register", body, plain, expect=400)
+        for headers in (plain, {}):
+            self.assertFalse(self.req("POST", "/api/client/register", body)["auto_close"])
+            self.req("POST", "/api/client/heartbeat", body)
+            self.req("POST", "/api/client/bye", body, headers)
+            self.assertFalse(self.srv.ctx.clients)
+
+    def test_run_server_shutdown(self):
+        body = {"client_id": "test_1234"}
+        with patch("imagesorter.server.create_server", return_value=(self.srv, self.port)):
+            self.srv.shutdown()
+            self.thread.join()
+            codes = []
+            def serve():
+                codes.append(run_server(port=0, open_browser=False, auto_close_grace=0.2))
+            worker = threading.Thread(target=serve, daemon=True)
+            worker.start()
+            self.req("POST", "/api/client/register", body)
+            self.req("POST", "/api/client/bye", body)
+            worker.join(2)
+            self.assertEqual(codes, [0])
 
     def test_full_http_workflow_and_security(self):
         # Static assets & no CDN
@@ -155,6 +235,61 @@ class TestServerAPI(unittest.TestCase):
         self.assertEqual(len(p1["items"]), 60)
         p5 = self.req("GET", "/api/items?page=5&page_size=60")
         self.assertEqual(len(p5["items"]), 60)
+
+
+
+
+class TestLifecycle(unittest.TestCase):
+    def setUp(self):
+        self.ctx = AppContext()
+        self.ctx.auto_close = True
+        clock = patch("imagesorter.server.time.monotonic", return_value=0)
+        self.clock = clock.start()
+        self.addCleanup(clock.stop)
+
+    def due(self, now):
+        self.clock.return_value = now
+        return self.ctx.ready_to_stop(5, 180)
+
+    def test_tabs_refresh_heartbeat_and_expiry(self):
+        event = self.ctx.client_event
+        event("bye", "unknown1")
+        self.assertFalse(self.due(500))
+        event("register", "client_1")
+        event("register", "client_2")
+        event("bye", "client_1")
+        self.assertFalse(self.due(510))
+        event("bye", "client_2")
+        self.assertFalse(self.due(514))
+        event("register", "client_3")
+        self.assertFalse(self.due(680))
+        event("heartbeat", "client_3")
+        self.assertFalse(self.due(800))
+        self.assertFalse(self.due(861))
+        self.assertTrue(self.due(866))
+
+    def test_jobs_and_writes(self):
+        self.ctx.client_event("register", "client_1")
+        self.ctx.client_event("bye", "client_1")
+        job = ImportJob("a", Path(), Path(), {})
+        self.ctx.jobs["a"] = job
+        self.assertFalse(self.due(6))
+        job.phase = "copying"
+        self.assertFalse(self.due(7))
+        job.phase = "done"
+        self.ctx.active_requests = 1
+        self.assertFalse(self.due(8))
+        self.ctx.active_requests = 0
+        self.assertTrue(self.due(9))
+
+    def test_awaiting_and_disabled(self):
+        self.ctx.client_event("register", "client_1")
+        self.ctx.client_event("bye", "client_1")
+        self.ctx.jobs["a"] = ImportJob("a", Path(), Path(), {}, phase="awaiting_confirm")
+        self.ctx.auto_close = False
+        self.assertFalse(self.due(10))
+        self.ctx.auto_close = True
+        self.assertTrue(self.due(11))
 
 
 if __name__ == "__main__":
