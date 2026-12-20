@@ -188,6 +188,7 @@ async function refreshState() {
   $('navWs').hidden = !hasWs;
   $('navGallery').hidden = !hasWs;
   $('navReport').hidden = !hasWs;
+  $('navMerge').hidden = !hasWs || app.view === 'wizard';
   $('undoBtn').hidden = !hasWs;
 
   if (hasWs) {
@@ -1074,6 +1075,322 @@ $('editConfirmOk').onclick = async () => {
   } finally { app.busy = false; $('editConfirmOk').disabled = false; }
 };
 
+// --- Merge an existing archive into the current workspace ---
+const mergeFlow = (() => {
+  const dlg = $('mergeDlg');
+  const pageSize = 6;
+  const storageKey = 'imagesorter.merge';
+  let url, phase, summary, offset, groups, changes, busy;
+  const visible = (id, show) => { $(id).hidden = !show; };
+  const text = (id, value) => { $(id).textContent = value; };
+  const category = name => name || '待分类';
+  const source = side => side === 'target' ? '当前工作区' : '来源';
+  const node = (tag, value, cls = '') => {
+    const n = document.createElement(tag);
+    n.className = cls;
+    n.textContent = value;
+    return n;
+  };
+
+  function remember(id) {
+    try {
+      if (id) sessionStorage.setItem(storageKey, JSON.stringify({id, changes: [...changes]}));
+      else sessionStorage.removeItem(storageKey);
+    } catch { /* Storage may be unavailable in a private window. */ }
+  }
+
+  function error(message = '') {
+    text('mergeError', message);
+    visible('mergeError', !!message);
+  }
+
+  function stage(next) {
+    phase = next;
+    const ready = phase === 'ready', done = phase === 'done';
+    const running = phase === 'merging' || phase === 'scanning';
+    text('mergeTitle', {scanning:'正在扫描文件夹', ready:'合并预览', merging:'正在合并文件夹',
+      done:'合并完成', error:'合并未完成'}[phase]);
+    text('mergePhase', done ? '3 / 3 · 完成' : phase === 'scanning' ? '1 / 3 · 扫描' :
+      ready ? '2 / 3 · 选择保留项' : phase === 'merging' ? '3 / 3 · 移动文件' : '请检查');
+    visible('mergeProgress', running);
+    visible('mergeSummary', ready || done);
+    visible('mergeReview', ready);
+    visible('mergeStart', ready);
+    visible('mergeResult', done);
+    visible('mergeGallery', done);
+    visible('mergeUndo', false);
+    $('mergeClean').disabled = true;
+    visible('mergeRetry', false);
+    visible('mergeClose', phase !== 'merging');
+    text('mergeClose', ready || phase === 'scanning' ? '取消' : '关闭');
+    text('mergeEffect', '');
+    if (!ready) $('mergeGroups').replaceChildren();
+    $('mergeContent').scrollTop = 0;
+  }
+
+  function progress(p) {
+    const bar = $('mergeProgress').querySelector('progress');
+    const total = p.total || 0;
+    bar.max = total || 1;
+    if (total) bar.value = p.checking || p.moved || 0;
+    else bar.removeAttribute('value');
+    $('mergeProgress').querySelector('p').textContent = (phase === 'scanning'
+      ? `已扫描 ${p.scanned || 0} 个文件 · ${source(p.side)}`
+      : p.checking ? `正在核对文件 ${p.checking} / ${total}`
+      : `已移动 ${p.moved || 0} / ${total} · 新增 ${p.added || 0} · 回收 ${p.recycled || 0}`
+    ) + '　' + (p.current_path || '');
+  }
+
+  function describe(s) {
+    const legacy = s.donor_type === 'legacy';
+    text('mergePaths', (legacy ? '旧版整理结果' : '来源工作区') + '　' + s.donor_dir +
+      '\n当前工作区　' + app.state.workspace);
+    const mapping = s.mapping.map(m => `${m.source || '无分类'} → ${category(m.category)}（${m.count} 张，${!m.category ? '待分类' : m.existing ? '复用' : '保留时新建'}）`);
+    const unique = Object.entries(s.nonduplicate_by_category).map(([k,n]) => category(k) + ' ' + n + ' 张');
+    $('mergeMap').querySelector('div').textContent = [...mapping,
+      '非重复来源图片 ' + s.nonduplicate_count + ' 张　' + unique.join('、')].join('\n');
+    const issues = $('mergeIssues');
+    const counts = s.counts;
+    issues.querySelector('summary').textContent = `跳过 ${s.skipped_count} 项（缺失 ${counts.missing || 0}，不支持 ${counts.unsupported || 0}，损坏 ${counts.error || 0}） · 提示 ${s.warnings.length} 条`;
+    issues.querySelector('div').textContent = [...s.skipped.map(i =>
+      `${source(i.side)} / ${i.path}　${i.reason}`), ...s.warnings].join('\n') || '无异常';
+  }
+
+  // Only overrides are retained between pages. Apply their deltas to server totals.
+  function totals() {
+    const s = summary;
+    let added = s.added;
+    const counts = new Map(Object.entries(s.added_by_category));
+    if (phase === 'ready') {
+      for (const {from, to} of changes.values()) {
+        for (const [candidate, step] of [[from, -1], [to, 1]]) {
+          if (candidate.side !== 'donor') continue;
+          added += step;
+          counts.set(candidate.category, (counts.get(candidate.category) || 0) + step);
+        }
+      }
+    }
+    const names = [...new Set(s.mapping.filter(m => !m.existing && m.category && counts.get(m.category) > 0)
+      .map(m => m.category))];
+    const donorTrash = s.donor_count - added;
+    const targetTrash = s.recycled - donorTrash;
+    const done = phase === 'done';
+    $('mergeStats').replaceChildren(statBox(s.target_count, '合并前 · 当前有效图片'), statBox(s.donor_count, '来源有效图片'),
+      statBox(s.group_count, '完全重复组'), statBox(added, done ? '已新增' : '将新增'),
+      statBox(s.recycled, done ? '已回收' : '将回收'), statBox(s.unique_count, '去重后图片'));
+    text('mergeCategories', (done ? '已新建分类' : '将新建分类') + '　' + (names.join('、') || '无'));
+    text('mergeEffect', `新增 ${added} 张　回收 ${s.recycled} 张（当前 ${targetTrash}，来源 ${donorTrash}）`);
+    return {added, donorTrash, targetTrash, names};
+  }
+
+  function renderGroups() {
+    const total = summary.group_count;
+    text('mergeHeading', total ? `完全重复 · 已选定 ${total} / ${total} 组（手动改选 ${changes.size} 组）` : '未发现完全重复图片');
+    visible('mergeReset', !!total);
+    visible('mergeHint', !!total);
+    visible('mergePages', total > pageSize);
+    $('mergePrev').disabled = !offset;
+    $('mergeNext').disabled = offset + pageSize >= total;
+    text('mergePage', `${offset / pageSize + 1} / ${Math.ceil(total / pageSize)}`);
+    $('mergeGroups').replaceChildren(...groups.map((g, index) => {
+      const set = node('fieldset', '', 'merge-set');
+      const choices = node('div', '', 'merge-options');
+      set.append(node('legend', `第 ${offset + index + 1} 组 · ${g.candidates.length} 份`), choices);
+      const best = g.candidates.find(c => c.recommended);
+      for (const c of g.candidates) {
+        const label = node('label', '', 'merge-choice');
+        const image = document.createElement('img');
+        image.loading = 'lazy';
+        image.src = c.thumb_url;
+        image.alt = '候选缩略图';
+        const detail = node('span', '', 'small');
+        const badge = source(c.side) + (c.item_id ? ' ' + padId(c.item_id) : '');
+        detail.append(node('span', badge, 'pill ' + c.side));
+        if (c.recommended) detail.append(node('strong', '　推荐'));
+        detail.append(node('span', c.path, 'block'), node('span', category(c.category) + ' · ' +
+          (c.taken_at || '时间未知'), 'block muted'), node('span', c.format + ' · ' + fmtBytes(c.size_bytes), 'block muted'));
+        const radio = document.createElement('input');
+        radio.type = 'radio';
+        radio.name = 'keep-' + g.group_id;
+        radio.checked = (changes.get(g.group_id)?.to.candidate_id || g.recommended) === c.candidate_id;
+        radio.onchange = () => {
+          const info = ({side, category, candidate_id}) => ({side, category, candidate_id});
+          if (c.recommended) changes.delete(g.group_id);
+          else changes.set(g.group_id, {from: info(best), to: info(c)});
+          remember(url.split('/').pop());
+          totals();
+          text('mergeHeading', `完全重复 · 已选定 ${total} / ${total} 组（手动改选 ${changes.size} 组）`);
+        };
+        detail.append(radio, '保留这份');
+        label.append(image, detail);
+        choices.append(label);
+      }
+      return set;
+    }));
+    totals();
+  }
+
+  async function page(start, scroll = true) {
+    const result = await api(url + '/groups?offset=' + start + '&limit=' + pageSize);
+    groups = result.groups;
+    offset = start;
+    renderGroups();
+    if (scroll) $('mergeReview').scrollIntoView({block:'start'});
+  }
+
+  async function poll(requestUrl = url) {
+    if (!dlg.open || requestUrl !== url) return;
+    visible('mergeRetry', false);
+    error();
+    try {
+      const job = await api(url);
+      if (!dlg.open || requestUrl !== url || phase === 'cancelled') return;
+      if (job.phase === 'cancelled') return close();
+      if (phase !== job.phase) stage(job.phase);
+      if (phase === 'scanning' || phase === 'merging') {
+        progress(job.progress);
+        setTimeout(() => poll(requestUrl), 350);
+        return;
+      }
+      if (phase === 'error') {
+        remember(null);
+        error(job.error);
+        return;
+      }
+      summary = job.summary;
+      describe(summary);
+      if (phase === 'ready') {
+        $('mergeStart').disabled = true;
+        await page(0, false);
+        $('mergeStart').disabled = !summary.donor_count && !summary.recycled;
+      } else if (phase === 'done') {
+        app.picVer = Date.now();
+        app.galPage = 1;
+        $('galQuery').value = '';
+        $('galCat').value = '__all__';
+        $('galSort').value = 'time_asc';
+        await switchView(app.view);
+        totals();
+        visible('mergeUndo', job.can_undo);
+        text('mergeNote', (summary.donor_type === 'legacy' ? '旧版索引保留为历史快照。' : '来源工作区的图片记录已同步。') +
+          '空文件夹默认保留，清理后撤销合并可重建。');
+        cleanLabel(summary.empty_count);
+      }
+    } catch (e) {
+      error(e.message);
+      visible('mergeRetry', true);
+      visible('mergeClose', true);
+    }
+  }
+
+  function cleanLabel(n) {
+    text('mergeClean', n ? `清理旧文件区空文件夹（${n} 个）` : '没有需要清理的空文件夹');
+    $('mergeClean').disabled = !n;
+  }
+
+  function close() {
+    remember(null);
+    phase = 'cancelled';
+    dlg.close();
+    $('mergeGroups').replaceChildren();
+  }
+
+  function open(id, saved = []) {
+    changes = new Map(saved);
+    url = '/api/merge/jobs/' + id;
+    remember(id);
+    stage('scanning');
+    progress({});
+    text('mergeCleanStatus', '');
+    $('mergeMap').open = $('mergeIssues').open = false;
+    dlg.showModal();
+    poll();
+  }
+
+  function bind(id, work) {
+    $(id).onclick = async () => {
+      if (busy) return;
+      busy = true;
+      error();
+      const content = $('mergeContent');
+      content.inert = true;
+      try { await work(); }
+      catch (e) { error(e.message); }
+      finally { busy = false; content.inert = false; }
+    };
+  }
+
+  $('navMerge').onclick = () => pickFolder($('navMerge'), '选择要合并进来的文件夹', '', false, async donor_dir => {
+    try {
+      $('navMerge').disabled = true;
+      const job = await api('/api/merge/scan', {body: {donor_dir}});
+      open(job.job_id);
+    } catch (e) { toast(e.message, true); }
+    finally { $('navMerge').disabled = false; }
+  });
+  bind('mergePrev', () => page(offset - pageSize));
+  bind('mergeNext', () => page(offset + pageSize));
+  bind('mergeReset', () => { changes.clear(); remember(url.split('/').pop()); renderGroups(); });
+  bind('mergeRetry', poll);
+  bind('mergeClose', async () => {
+    if (phase === 'ready' || phase === 'scanning') {
+      try { await api(url + '/cancel', {body:{}}); }
+      catch (e) { if ($('mergeRetry').hidden) throw e; }
+    }
+    close();
+  });
+  dlg.oncancel = e => { e.preventDefault(); if (!$('mergeClose').hidden) $('mergeClose').click(); };
+  bind('mergeStart', async () => {
+    const {added, donorTrash, targetTrash, names} = totals();
+    const msg = [
+      '来源　' + summary.donor_dir, '并入　' + app.state.workspace,
+      `将移动 ${added} 张来源图片到当前工作区，包括非重复图片和选中的来源副本。`,
+      `其余 ${summary.recycled} 张重复副本进入各自回收站（当前 ${targetTrash} 张，来源 ${donorTrash} 张）。`,
+      '新建分类　' + (names.join('、') || '无'),
+      summary.donor_type === 'legacy' ? '旧版 _索引 不会更新，仅保留为历史快照。' : '来源工作区的数据库会同步更新。',
+      '不永久删除文件，不移动其他文件。完成后可撤销本次合并。'
+    ].join('\n');
+    if (!await showConfirm(msg, '确认合并', true)) return;
+    const selections = Object.fromEntries([...changes].map(([key, value]) => [key, value.to.candidate_id]));
+    $('mergeStart').disabled = true;
+    try {
+      await api(url + '/execute', {body:{version:summary.version, selections}});
+      stage('merging');
+      progress({});
+      await poll();
+    } catch (e) {
+      $('mergeStart').disabled = false;
+      visible('mergeRetry', true);
+      throw e;
+    }
+  });
+  bind('mergeClean', async () => {
+    const {remaining} = await api(url + '/empty-dirs');
+    cleanLabel(remaining);
+    if (!remaining || !await showConfirm(`${summary.donor_dir}\n只移除该来源下的 ${remaining} 个空文件夹，不动任何文件、来源根目录、内部目录或链接。撤销合并时将重建这些目录。`, '确认清理', true)) return;
+    const result = await api(url + '/cleanup-empty-dirs', {body:{}});
+    cleanLabel(result.remaining);
+    text('mergeCleanStatus', ` 已清理 ${result.removed} 个，剩余 ${result.remaining} 个。`);
+  });
+  bind('mergeUndo', async () => {
+    if (!await showConfirm('将恢复双方图片、分类和已清理的目录。确认撤销本次合并？', '确认撤销')) return;
+    await api('/api/undo', {body:{version:summary.version}});
+    close();
+    app.picVer = Date.now();
+    await switchView(app.view);
+    toast('已撤销合并，来源文件和目录已恢复');
+  });
+  bind('mergeGallery', async () => { close(); await switchView('gallery'); });
+
+  function resume() {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(storageKey));
+      if (saved && /^[a-f0-9]{32}$/.test(saved.id)) open(saved.id, saved.changes);
+    } catch { remember(null); }
+  }
+  return {resume};
+})();
+
 // --- Bootstrap ---
 function trackPage() {
   let timer;
@@ -1101,6 +1418,7 @@ function trackPage() {
   try {
     await refreshState();
     await switchView(app.state.has_workspace ? 'workspace' : 'home');
+    if (app.state.has_workspace) mergeFlow.resume();
   } catch (e) {
     toast(e.message, true);
   }

@@ -123,6 +123,14 @@ class WorkspaceStore:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
+        if not allow_importing:
+            from .merge_transaction import LEDGER, recover_locked
+            try:
+                if (self.root / LEDGER).exists():
+                    recover_locked(self)
+            except Exception as exc:
+                self.conn.close()
+                raise ValueError(f"合并恢复失败，请恢复来源目录和文件后重新打开：{exc}") from exc
 
     def close(self) -> None:
         with self.lock:
@@ -670,6 +678,10 @@ class WorkspaceStore:
             kind = act["kind"]
             payload = json.loads(act["payload"])
             now = _now()
+
+            if kind == "merge":
+                from .merge_transaction import undo_merge
+                return undo_merge(self, act["seq"], payload)
 
             if kind == "classify":
                 row = self.conn.execute("SELECT * FROM items WHERE id = ? AND status = 'active'", (payload["id"],)).fetchone()

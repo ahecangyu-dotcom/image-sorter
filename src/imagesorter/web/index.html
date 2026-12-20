@@ -17,6 +17,7 @@
     <button type="button" data-view="workspace" id="navWs" hidden>逐张分类 <span id="navUnsorted" class="pill">0</span></button>
     <button type="button" data-view="gallery" id="navGallery" hidden>全部画廊</button>
     <button type="button" data-view="report" id="navReport" hidden>整理报告</button>
+    <button type="button" id="navMerge" hidden>合并文件夹…</button>
     <button type="button" id="undoBtn" hidden disabled>撤销上一步</button>
   </nav>
 </header>
@@ -31,7 +32,7 @@
   <section class="hero card">
     <h1>ImageSorter</h1>
     <p class="lead">选择装满杂乱图片的源文件夹 → 识别拍摄时间并按时间排序复制到新工作区 → 自定义分类文件夹 → 逐张看图分类，直至完成。</p>
-    <p class="privacy">100% 本地离线运行 · 仅监听 127.0.0.1 · 源文件夹只读不改原件 · 无 AI / 无联网 / 无遥测</p>
+    <p class="privacy">100% 本地离线运行 · 仅监听 127.0.0.1 · 新建项目只读源文件夹，合并会移动图片 · 无 AI / 无联网 / 无遥测</p>
     <div class="row gap">
       <button type="button" class="primary lg" id="btnNewProject">＋ 新建整理项目</button>
       <button type="button" class="lg" id="btnOpenWorkspace">打开已有工作区…</button>
@@ -312,6 +313,58 @@
     <button type="button" id="editCancel">取消</button>
     <button type="button" class="primary" id="editSave">保存并覆盖</button>
   </div>
+</dialog>
+
+<dialog id="mergeDlg" aria-labelledby="mergeTitle">
+  <header class="row between gap wrap">
+    <h2 id="mergeTitle">合并文件夹</h2>
+    <span id="mergePhase" class="pill"></span>
+  </header>
+  <div id="mergeContent" class="wrap-any">
+    <div id="mergeProgress" role="status">
+      <progress class="full"></progress>
+      <p></p>
+    </div>
+    <section id="mergeSummary" hidden>
+      <div id="mergePaths" class="small muted"></div>
+      <div id="mergeStats" class="stats-grid"></div>
+      <strong id="mergeCategories"></strong>
+      <details id="mergeMap">
+        <summary>分类映射与非重复图片</summary>
+        <div class="merge-list"></div>
+      </details>
+      <details id="mergeIssues">
+        <summary></summary>
+        <div class="merge-list"></div>
+      </details>
+    </section>
+    <section id="mergeReview" hidden>
+      <div class="row between gap wrap">
+        <h3 id="mergeHeading"></h3>
+        <button id="mergeReset">全部采用推荐</button>
+      </div>
+      <p id="mergeHint" class="muted small">每组只保留一份。优先推荐当前工作区中编号最小的图片，否则推荐拍摄时间最早的来源图片。其余副本进入各自的回收站。</p>
+      <div id="mergeGroups"></div>
+      <div id="mergePages" class="row center gap">
+        <button id="mergePrev">上一页</button><span id="mergePage"></span><button id="mergeNext">下一页</button>
+      </div>
+    </section>
+    <section id="mergeResult" class="sub-card" hidden>
+      <h3>来源目录</h3>
+      <p id="mergeNote"></p>
+      <button id="mergeClean"></button>
+      <span id="mergeCleanStatus" role="status"></span>
+    </section>
+  </div>
+  <div id="mergeError" class="wrap-any" role="alert" hidden></div>
+  <footer class="row gap wrap">
+    <strong id="mergeEffect" aria-live="polite"></strong>
+    <button id="mergeRetry" hidden>重新获取进度</button>
+    <button id="mergeClose">取消</button>
+    <button id="mergeUndo" hidden>撤销本次合并</button>
+    <button id="mergeGallery" class="primary" hidden>前往画廊</button>
+    <button id="mergeStart" class="primary" hidden>开始合并</button>
+  </footer>
 </dialog>
 
 <dialog id="confirmDlg">

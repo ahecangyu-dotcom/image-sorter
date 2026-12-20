@@ -24,6 +24,8 @@ from .fs import (
     remove_recent,
     require,
 )
+from .merge import MergeJob
+from .merge_transaction import LEDGER, action, cleanup, execute
 from .scanner import ScanResult, execute_import, scan_source
 from .store import WorkspaceStore
 
@@ -67,6 +69,8 @@ class AppContext:
         self.active_requests = 0
         self.stopping = False
         self.store: WorkspaceStore | None = None
+        self.merge_jobs: dict[str, MergeJob] = {}
+        self.writing = False
         self.jobs: dict[str, ImportJob] = {}
         if workspace:
             self.open_workspace(workspace)
@@ -91,6 +95,7 @@ class AppContext:
                     if not self.clients:
                         self.empty_since = now
             if (not self.auto_close or self.empty_since is None or now - self.empty_since < grace
+                    or any(j.phase in ("scanning", "merging") for j in self.merge_jobs.values())
                     or self.active_requests or any(j.phase in ("scanning", "copying")
                                                    for j in self.jobs.values())):
                 return False
@@ -225,9 +230,9 @@ class ImageSorterHandler(BaseHTTPRequestHandler):
         if data:
             self.wfile.write(data)
 
-    def _read_json(self, *, beacon=False) -> dict[str, Any]:
+    def _read_json(self, *, beacon=False, limit=MAX_BODY_BYTES) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0"))
-        require(0 <= length <= MAX_BODY_BYTES, "请求体过大或格式错误")
+        require(0 <= length <= limit, "请求体过大或格式错误")
         if length == 0:
             return {}
         mime = self.headers.get_content_type()
@@ -247,9 +252,104 @@ class ImageSorterHandler(BaseHTTPRequestHandler):
         if sfs is not None:
             require(sfs in ("none", "same-origin"), "拒绝跨站请求")
 
+    def merge_api(self, ctx, key, qs):
+        def reply(data):
+            return self._send(200, _json_bytes(data), "application/json")
+
+        def launch(job, phase, work, success):
+            def worker():
+                try:
+                    work()
+                    with job.lock:
+                        job.phase = "cancelled" if job.cancel.is_set() else success
+                        if job.phase == "done":
+                            job.candidates.clear()
+                            job.rows.clear()
+                            job.groups.clear()
+                except Exception as exc:
+                    with job.lock:
+                        job.error = "" if job.cancel.is_set() else f"合并任务失败：{exc}"
+                        job.phase = "cancelled" if job.cancel.is_set() else "error"
+
+            job.phase = phase
+            try:
+                threading.Thread(target=worker, daemon=True).start()
+            except RuntimeError:
+                job.phase = "error"
+                raise
+
+        post = self.command == "POST"
+        store = ctx.require_store()
+        if post and key == "api/merge/scan":
+            raw = self._read_json().get("donor_dir")
+            require(isinstance(raw, str) and raw.strip(), "请选择来源目录")
+            with ctx.lock:
+                require(not any(j.phase in ("scanning", "awaiting_confirm", "copying")
+                                for j in ctx.jobs.values()), "导入尚未完成，请稍后重试")
+                job = MergeJob(store, Path(raw))
+                # A new scan supersedes stale previews, without discarding undo history.
+                for old in list(ctx.merge_jobs.values()):
+                    if old.phase != "done" or old.target != store.root:
+                        ctx.merge_jobs.pop(old.id, None)
+                ctx.merge_jobs[job.id] = job
+                launch(job, "scanning", lambda: job.scan(store), "ready")
+            return reply({"job_id": job.id})
+
+        match = re.fullmatch(r"api/merge/jobs/([a-f0-9]+)(?:/(groups|execute|cancel|empty-dirs|"
+                             r"cleanup-empty-dirs|thumb/c[0-9]+))?", key)
+        require(match, "无效的合并接口")
+        job_id, route = match.groups()
+        job = ctx.merge_jobs.get(job_id)
+        require(job and job.target == store.root, "找不到当前工作区的合并任务")
+        with job.lock:
+            if self.command == "GET":
+                if not route:
+                    can_undo = False
+                    if job.phase == "done":
+                        with store.lock:
+                            can_undo = bool(action(store, job))
+                    return reply(dict(job_id=job.id, phase=job.phase, progress=job.progress,
+                                      summary=job.summary, error=job.error,
+                                      can_undo=can_undo))
+                if route == "groups":
+                    require(job.phase == "ready", "合并预览尚未就绪")
+                    start = int(qs.get("offset", ["0"])[0])
+                    limit = int(qs.get("limit", ["20"])[0])
+                    require(start >= 0 and 1 <= limit <= 100, "分页参数无效")
+                    return reply(dict(total=len(job.groups), offset=start,
+                                      groups=list(job.groups.values())[start:start+limit]))
+                if route == "empty-dirs":
+                    require(job.phase == "done" and not qs, "不能预览该任务的空目录")
+                    return reply(cleanup(store, job, preview=True))
+                if route.startswith("thumb/"):
+                    require(not qs, "缩略图不接受路径参数")
+                    return self._send(200, job.thumb(route.split("/")[1]), "image/jpeg")
+            if post and route == "cancel":
+                require(job.phase in ("ready", "scanning"), "当前任务不可取消，请等待合并完成")
+                job.cancel.set()
+                if job.phase == "ready":
+                    job.phase = "cancelled"
+                return reply({"ok": True})
+            if post and route == "execute":
+                body = self._read_json(limit=2 * 1024 * 1024)
+                require(job.phase == "ready" and not job.cancel.is_set(), "任务尚未就绪或已执行")
+                require(str(body.get("version")) == job.version, "版本不匹配，请重新扫描")
+                with store.lock:
+                    store._check_version(job.version)
+                require(not any(j.phase in ("scanning", "copying", "awaiting_confirm")
+                                for j in ctx.jobs.values()), "导入尚未完成")
+                keep = job.selection(body.get("selections", {}))
+                launch(job, "merging", lambda: execute(store, job, keep), "done")
+                return reply({"job_id": job.id})
+            if post and route == "cleanup-empty-dirs":
+                require(job.phase == "done" and not qs and not self._read_json(),
+                        "仅允许清理已完成任务的来源目录，不接受路径参数")
+                return reply(cleanup(store, job))
+        raise ValueError("不支持的合并请求")
+
     def _dispatch(self) -> None:
         ctx: AppContext = self.server.ctx  # type: ignore[attr-defined]
-        tracked = False
+        tracked = writing = False
         try:
             self._check_local_security()
             parsed = urlparse(self.path)
@@ -292,6 +392,21 @@ class ImageSorterHandler(BaseHTTPRequestHandler):
                 ctx.client_event(action, body.get("client_id"))
                 return self._send(200, _json_bytes({"ok": True, "auto_close": ctx.auto_close}), "application/json")
 
+            # Reserve writes before reading request bodies. The worker owns the
+            # workspace after launch, but progress, cancellation and heartbeats stay live.
+            merge_route = key.startswith("api/merge/")
+            if method != "GET" and not (merge_route and key.endswith("/cancel")):
+                with ctx.lock:
+                    require(not ctx.writing and not any(j.phase in ("scanning", "merging")
+                                                        for j in ctx.merge_jobs.values()),
+                            "工作区正在写入或合并，请稍后重试")
+                    if ctx.store and key != "api/workspace/open":
+                        require(not (ctx.store.root / LEDGER).exists(),
+                                "合并尚未恢复，请重新打开目标工作区")
+                    ctx.writing = writing = True
+            if merge_route:
+                return self.merge_api(ctx, key, qs)
+
             # Static frontend routes
             if method == "GET" and key in ("", "index.html", "workspace", "gallery", "report", "wizard"):
                 data, mime = _read_web_asset("index.html")
@@ -304,17 +419,17 @@ class ImageSorterHandler(BaseHTTPRequestHandler):
 
             # System / Workspace / Import APIs
             if method == "GET" and key == "api/state":
-                with ctx.lock:
-                    if ctx.store is None:
-                        return self._send(200, _json_bytes({
-                            "app_version": __version__,
-                            "has_workspace": False,
-                            "workspace": None,
-                        }), "application/json")
-                    st = ctx.store.state()
-                    st["app_version"] = __version__
-                    st["has_workspace"] = True
-                    return self._send(200, _json_bytes(st), "application/json")
+                store = ctx.store
+                if store is None:
+                    return self._send(200, _json_bytes({
+                        "app_version": __version__,
+                        "has_workspace": False,
+                        "workspace": None,
+                    }), "application/json")
+                st = store.state()
+                st["app_version"] = __version__
+                st["has_workspace"] = True
+                return self._send(200, _json_bytes(st), "application/json")
 
             if method == "GET" and key == "api/recent":
                 return self._send(200, _json_bytes({"items": load_recent()}), "application/json")
@@ -397,14 +512,14 @@ class ImageSorterHandler(BaseHTTPRequestHandler):
             m = re.fullmatch(r"api/items/(\d+)/(thumb|preview|full)", key)
             if method == "GET" and m:
                 item_id, kind = int(m.group(1)), m.group(2)
-                if kind == "thumb":
-                    p = store.ensure_thumb(item_id)
-                    return self._send(200, p.read_bytes(), "image/jpeg")
-                if kind == "preview":
-                    p = store.ensure_preview(item_id)
-                    return self._send(200, p.read_bytes(), "image/jpeg")
-                p, mime = store.full_image_path(item_id)
-                return self._send(200, p.read_bytes(), mime)
+                with store.lock:
+                    if kind == "full":
+                        p, mime = store.full_image_path(item_id)
+                    else:
+                        p = store.ensure_thumb(item_id) if kind == "thumb" else store.ensure_preview(item_id)
+                        mime = "image/jpeg"
+                    data = p.read_bytes()
+                return self._send(200, data, mime)
 
             m = re.fullmatch(r"api/items/(\d+)/(classify|rename|delete|edit)", key)
             if method == "POST" and m:
@@ -452,6 +567,8 @@ class ImageSorterHandler(BaseHTTPRequestHandler):
         finally:
             if tracked:
                 with ctx.lock:
+                    if writing:
+                        ctx.writing = False
                     ctx.active_requests -= 1
 
     do_GET = do_POST = do_PATCH = do_DELETE = _dispatch

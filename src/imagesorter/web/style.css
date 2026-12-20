@@ -301,3 +301,31 @@ dialog.wide-dlg { width: min(880px, 96vw); }
   #editLoupeWrap { width: 120px; top: 6px; right: 6px; }
   #editLoupe { width: 120px; height: 120px; }
 }
+
+/* Folder merge */
+#mergeDlg { width: min(1060px, 96vw); padding: 0; max-height: 92vh; }
+#mergeDlg[open] { display: flex; flex-direction: column; }
+#mergeDlg header, #mergeDlg footer { padding: 14px 22px; background: #f5f9f6; }
+#mergeDlg header { border-bottom: 1px solid #dce5df; }
+#mergeDlg footer { border-top: 1px solid #dce5df; justify-content: flex-end; }
+#mergeDlg h2, #mergeDlg h3 { margin: 0; }
+#mergeContent { overflow: auto; padding: 18px 22px; overscroll-behavior: contain; }
+#mergeDlg details { margin-top: 10px; }
+#mergeDlg summary { cursor: pointer; color: #155747; }
+#mergePaths, #confirmMsg { white-space: pre-line; overflow-wrap: anywhere; }
+#mergeReview { border-top: 1px solid #dce5df; margin-top: 18px; padding-top: 14px; }
+#mergeEffect { margin-right: auto; color: #155747; }
+#mergeError { background: #fff2e9; color: #923112; padding: 12px 22px; }
+#mergeDlg progress, #mergeDlg input { accent-color: #155747; }
+.merge-list { white-space: pre-line; padding: 10px 14px; background: #f6f9f7; max-height: 200px; overflow: auto; font-size: 14px; }
+.merge-set { border: 0; padding: 0; margin: 0 0 20px; min-width: 0; }
+.merge-set legend { font-weight: 600; margin-bottom: 8px; }
+.merge-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(290px, 100%), 1fr)); gap: 10px; }
+.merge-choice { display: flex; align-items: center; gap: 12px; padding: 12px; border-radius: 10px; border: 1px solid #cbd9d2; cursor: pointer; min-width: 0; }
+.merge-choice:hover { border-color: #155747; }
+.merge-choice:has(:checked) { background: #eff9f4; border-color: #155747; box-shadow: inset 0 0 0 1px #155747; }
+.merge-choice img { width: min(32%, 125px); aspect-ratio: 1; object-fit: contain; border-radius: 6px; background: #e6ebe8; }
+.merge-choice .donor { background: #fcead3; color: #7e4312; }
+.merge-choice input { margin: 0 6px 0 0; }
+.merge-choice .small { min-width: 0; }
+.merge-choice strong { color: #145745; }
