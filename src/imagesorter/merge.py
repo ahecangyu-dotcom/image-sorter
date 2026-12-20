@@ -21,7 +21,8 @@ CONFIDENCE = {"高": "high", "中": "medium", "低": "low", "无": "none"}
 
 
 def identify(target, donor):
-    require(donor.is_dir() and not is_link(donor), "来源目录不存在或为链接")
+    require(donor.is_dir() and not is_link(donor),
+            "来源目录不存在或为链接（支持旧版整理结果、ImageSorter 工作区或普通图片文件夹）")
     require(not paths_overlap(target, donor), "来源与目标不能相同或互相包含")
     project = safe_join(donor, ".imagesorter/project.json")
     if project.is_file():
@@ -32,15 +33,19 @@ def identify(target, donor):
         require(not safe_join(donor, ".imagesorter/merge_pending.json").exists(),
                 "请先打开来源工作区恢复未完成的合并")
         return "workspace"
-    require(safe_join(donor, MANIFEST).is_file(),
-            "只支持合并旧版整理结果（含 _索引/manifest.jsonl）或 ImageSorter 工作区")
-    return "legacy"
+    if safe_join(donor, MANIFEST).is_file():
+        return "legacy"
+    return "plain"
 
 
 def identity(root, kind):
-    # Bind previews, cleanup and undo to the same folder and metadata file.
-    metadata = safe_join(root, MANIFEST if kind == "legacy" else DB)
-    return [[st.st_dev, st.st_ino] for st in (root.stat(), metadata.stat())]
+    # Bind previews, cleanup and undo to the same folder (and metadata file when present).
+    paths = [root]
+    if kind == "legacy":
+        paths.append(safe_join(root, MANIFEST))
+    elif kind == "workspace":
+        paths.append(safe_join(root, DB))
+    return [[st.st_dev, st.st_ino] for st in (p.stat() for p in paths)]
 
 
 def protected(path):
@@ -156,10 +161,33 @@ class MergeJob:
         for rel in records:
             self.skip("donor", rel, "missing", "清单文件不存在或已忽略")
 
+    def plain_files(self):
+        def walk(folder):
+            for p in sorted(folder.iterdir(), key=lambda p: (p.name.casefold(), p.name)):
+                self.checkpoint()
+                if is_link(p) or _is_excluded(p.name, True, DEFAULT_EXCLUDE_PATTERNS):
+                    continue
+                if p.is_dir():
+                    if p.name.startswith("_"):
+                        continue
+                    if not getattr(p.stat(), "st_file_attributes", 0) & 0x406:
+                        yield from walk(p)
+                elif p.is_file():
+                    rel = p.relative_to(self.donor).as_posix()
+                    if rel.startswith("_"):
+                        continue
+                    if p.suffix.lower() not in IMAGE_EXTS:
+                        self.skip("donor", rel, "unsupported", "不支持的文件类型")
+                    else:
+                        yield rel
+
+        yield from walk(self.donor)
+
     def add(self, side, rel, rec):
         self.checkpoint()
         self.progress = dict(scanned=len(self.candidates) + len(self.skipped), current_path=rel, side=side)
         legacy = side == "donor" and self.kind == "legacy"
+        plain = side == "donor" and self.kind == "plain"
         root = self.target if side == "target" else self.donor
         if not legacy:
             require(not rel.startswith(("/", ".", "_")) and Path(rel).suffix.lower() in IMAGE_EXTS,
@@ -190,6 +218,9 @@ class MergeJob:
                 warn("清单文件名含路径，已改用实际文件名")
             custom = str(rec.get("自定义名") or "")
             expected = rec.get("SHA256")
+        elif plain:
+            taken, source, confidence = detect_timestamp(p, info["exif"])
+            cat, original, custom, expected = "", p.name, "", None
         else:
             taken, source, confidence = (rec[k] for k in ("taken_at", "time_source", "time_confidence"))
             cat, original, custom = rec["category"], rec["original_name"], rec["custom_name"]
@@ -210,7 +241,7 @@ class MergeJob:
                 cat = self.names.setdefault(cat.casefold(), cat)
         key = f"c{len(self.candidates)}"
         self.candidates[key] = dict(
-            candidate_id=key, side=side, item_id=None if legacy else rec["id"], path=rel,
+            candidate_id=key, side=side, item_id=None if (legacy or plain) else rec["id"], path=rel,
             original_name=original, custom_name=custom, category=cat, source_category=raw,
             taken_at=taken, time_source=source, time_confidence=confidence, sha256=digest,
             thumb_url=f"/api/merge/jobs/{self.id}/thumb/{key}",
@@ -238,7 +269,13 @@ class MergeJob:
         if self.kind == "legacy":
             for rel, rec in self.legacy_files():
                 self.add("donor", rel, rec)
+        elif self.kind == "plain":
+            for rel in self.plain_files():
+                self.add("donor", rel, None)
         self.checkpoint()
+        donors = [c for c in self.candidates.values() if c["side"] == "donor"]
+        if self.kind == "plain":
+            require(donors, "来源文件夹中没有可识别的可见图片（隐藏文件与不支持格式已忽略/跳过）")
         hashes = defaultdict(list)
         for c in self.candidates.values():
             hashes[c["sha256"]].append(c)
@@ -255,7 +292,6 @@ class MergeJob:
                 c["recommended"] = c is best
                 c["group_id"] = digest
             self.groups[digest] = dict(group_id=digest, recommended=best["candidate_id"], candidates=members)
-        donors = [c for c in self.candidates.values() if c["side"] == "donor"]
         mapping = Counter((c["source_category"], c["category"]) for c in donors)
         self.progress = dict(scanned=len(self.candidates) + len(self.skipped), current_path="")
         self.summary = dict(

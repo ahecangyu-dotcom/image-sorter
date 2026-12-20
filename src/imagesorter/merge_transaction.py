@@ -168,7 +168,7 @@ def endpoints(plan, move, undo):
     destination = side if move["trash"] else "target"
     require(destination == move["destination"], "目标不匹配")
     if move["trash"]:
-        folder = "_删除回收站" if side == "donor" and plan["kind"] == "legacy" else ".imagesorter/trash"
+        folder = "_删除回收站" if side == "donor" and plan["kind"] != "workspace" else ".imagesorter/trash"
         require(move["dst"] == folder + "/" + Path(move["dst"]).name, "回收站路径无效")
     else:
         folder, name = move["dst"].split("/", 1)
@@ -181,7 +181,7 @@ def endpoints(plan, move, undo):
 
 
 def trash_for(plan, side):
-    folder = "_删除回收站" if side == "donor" and plan["kind"] == "legacy" else ".imagesorter/trash"
+    folder = "_删除回收站" if side == "donor" and plan["kind"] != "workspace" else ".imagesorter/trash"
     return safe_join(Path(plan[side]), folder)
 
 

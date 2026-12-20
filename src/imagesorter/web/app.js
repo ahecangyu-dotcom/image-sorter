@@ -1160,8 +1160,8 @@ const mergeFlow = (() => {
   }
 
   function describe(s) {
-    const legacy = s.donor_type === 'legacy';
-    text('mergePaths', (legacy ? '旧版整理结果' : '来源工作区') + '　' + s.donor_dir +
+    const donorLabel = {legacy: '旧版整理结果', workspace: '来源工作区', plain: '普通图片文件夹'}[s.donor_type] || '来源目录';
+    text('mergePaths', donorLabel + '　' + s.donor_dir +
       '\n当前工作区　' + app.state.workspace);
     const mapping = s.mapping.map(m => `${m.source || '无分类'} → ${category(m.category)}（${m.count} 张，${!m.category ? '待分类' : m.existing ? '复用' : '保留时新建'}）`);
     const unique = Object.entries(s.nonduplicate_by_category).map(([k,n]) => category(k) + ' ' + n + ' 张');
@@ -1290,8 +1290,12 @@ const mergeFlow = (() => {
         await switchView(app.view);
         totals();
         visible('mergeUndo', job.can_undo);
-        text('mergeNote', (summary.donor_type === 'legacy' ? '旧版索引保留为历史快照。' : '来源工作区的图片记录已同步。') +
-          '空文件夹默认保留，清理后撤销合并可重建。');
+        const notePrefix = summary.donor_type === 'legacy'
+          ? '旧版索引保留为历史快照。'
+          : summary.donor_type === 'plain'
+          ? '未合并的隐藏文件与不支持格式已保留在原处。'
+          : '来源工作区的图片记录已同步。';
+        text('mergeNote', notePrefix + '空文件夹默认保留，清理后撤销合并可重建。');
         cleanLabel(summary.empty_count);
       }
     } catch (e) {
@@ -1365,7 +1369,11 @@ const mergeFlow = (() => {
       `将移动 ${added} 张来源图片到当前工作区，包括非重复图片和选中的来源副本。`,
       `其余 ${summary.recycled} 张重复副本进入各自回收站（当前 ${targetTrash} 张，来源 ${donorTrash} 张）。`,
       '新建分类　' + (names.join('、') || '无'),
-      summary.donor_type === 'legacy' ? '旧版 _索引 不会更新，仅保留为历史快照。' : '来源工作区的数据库会同步更新。',
+      summary.donor_type === 'legacy'
+        ? '旧版 _索引 不会更新，仅保留为历史快照。'
+        : summary.donor_type === 'plain'
+        ? '普通图片文件夹的可见图片将全部进入「待分类」，落选重复项进来源 _删除回收站，隐藏文件与不支持格式保留原处。'
+        : '来源工作区的数据库会同步更新。',
       '不永久删除文件，不移动其他文件。完成后可撤销本次合并。'
     ].join('\n');
     if (!await showConfirm(msg, '确认合并', true)) return;

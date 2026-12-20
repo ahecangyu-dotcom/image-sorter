@@ -279,7 +279,7 @@ class MergeTests(unittest.TestCase):
 
     def test_api(self):
         self.start()
-        for path in (self.root, self.target, self.target / "Cats", self.original, self.root / "missing"):
+        for path in (self.root, self.target, self.target / "Cats", self.manifest, self.root / "missing"):
             self.req("merge/scan", {"donor_dir": str(path)}, 400)
         for headers in ({"Host": "invalid"}, {"Origin": "invalid"}, {"Sec-Fetch-Site": "cross-site"}):
             self.req("merge/scan", {"donor_dir": str(self.donor)}, 400, **headers)
