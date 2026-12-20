@@ -7,6 +7,10 @@ CLI help / non-image operations can run even if Pillow is missing.
 from __future__ import annotations
 
 import io
+import os
+import shutil
+import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +58,60 @@ def is_heif_bytes(path: Path) -> bool:
         return False
 
 
+_decode_slots = threading.BoundedSemaphore(2)
+
+
+class HeifDecodeError(ValueError):
+    """An unavailable or unusable HEIF decoder, reported as an unsupported item."""
+
+
+def _find_ffmpeg() -> str | None:
+    configured = os.environ.get("IMAGESORTER_FFMPEG")
+    if configured and os.path.isfile(configured) and os.access(configured, os.X_OK):
+        if os.name != "nt" or configured.lower().endswith(".exe"):
+            return os.path.abspath(configured)
+    return shutil.which("ffmpeg")
+
+
+def _decode_heif(path: Path, Image):
+    exe = _find_ffmpeg()
+    if not exe:
+        raise HeifDecodeError("HEIC/HEIF 需要 pillow-heif 或 FFmpeg，请检查 PATH 或 IMAGESORTER_FFMPEG")
+    # Force the ISO media demuxer and local files only, even for a misleading suffix.
+    args = [exe, "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-protocol_whitelist", "file", "-f", "mov", "-i", str(path.resolve()),
+            "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]
+    with _decode_slots:
+        try:
+            proc = subprocess.run(args, shell=False, capture_output=True, timeout=60,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except subprocess.TimeoutExpired as exc:
+            raise HeifDecodeError("FFmpeg 解码 HEIC 超时（60 秒）") from exc
+        except OSError as exc:
+            raise HeifDecodeError("无法启动 FFmpeg，请检查程序路径和执行权限") from exc
+        if proc.returncode:
+            raise HeifDecodeError(f"FFmpeg 无法解码 HEIC（退出码 {proc.returncode}），请检查文件或解码器版本")
+        try:
+            im = Image.open(io.BytesIO(proc.stdout), formats=["PNG"])
+            im.load()
+        except Exception as exc:
+            raise HeifDecodeError("FFmpeg 未返回有效的 PNG 图像") from exc
+        im.format = "HEIC"
+        return im
+
+
+def _open_image(path: Path, Image):
+    if path.suffix.lower() in {".heic", ".heif"} or is_heif_bytes(path):
+        if not has_heif_support():
+            return _decode_heif(path, Image)
+        try:
+            import pillow_heif
+            pillow_heif.register_heif_opener()
+        except Exception as exc:
+            raise HeifDecodeError(f"HEIC 解码器不可用：{exc}") from exc
+    return Image.open(path)
+
+
 def probe_image(path: Path) -> dict[str, Any]:
     """Read image metadata and EXIF tags without modifying the file."""
     try:
@@ -63,27 +121,13 @@ def probe_image(path: Path) -> dict[str, Any]:
     if size <= 0:
         return {"status": "error", "reason": "零字节文件"}
 
-    is_heif = path.suffix.lower() in {".heic", ".heif"} or is_heif_bytes(path)
-    if is_heif:
-        if not has_heif_support():
-            return {
-                "status": "unsupported",
-                "format": "HEIC",
-                "reason": "HEIC 需要可选解码器 pillow-heif",
-            }
-        try:
-            import pillow_heif
-            pillow_heif.register_heif_opener()
-        except Exception as exc:
-            return {"status": "unsupported", "format": "HEIC", "reason": f"HEIC 解码器不可用：{exc}"}
-
     Image, _ = _ensure_pillow()
     try:
-        with Image.open(path) as im:
+        with _open_image(path, Image) as im:
             fmt = (im.format or "").upper()
             if fmt == "HEIF":
                 fmt = "HEIC"
-            if fmt not in SUPPORTED_FORMATS and not (fmt == "HEIC" and has_heif_support()):
+            if fmt not in SUPPORTED_FORMATS and fmt != "HEIC":
                 return {"status": "unsupported", "format": fmt or "UNKNOWN", "reason": f"不支持的格式：{fmt or path.suffix}"}
             im.load()
             w, h = im.size
@@ -113,6 +157,8 @@ def probe_image(path: Path) -> dict[str, Any]:
                 "size_bytes": int(size),
                 "exif": exif_tags,
             }
+    except HeifDecodeError as exc:
+        return {"status": "unsupported", "format": "HEIC", "reason": str(exc)}
     except Exception as exc:
         return {"status": "error", "reason": f"图片损坏或无法解码：{exc}"}
 
@@ -128,20 +174,15 @@ def _to_rgb_white_bg(im, Image):
     return im
 
 
-def render_jpeg_variant(src_path: Path, max_side: int, quality: int = 85) -> bytes:
+def render_jpeg_variant(src_path: Path, max_side: int | None, quality: int = 85) -> bytes:
     Image, ImageOps = _ensure_pillow()
-    if has_heif_support():
-        try:
-            import pillow_heif
-            pillow_heif.register_heif_opener()
-        except Exception:
-            pass
-    with Image.open(src_path) as raw:
+    with _open_image(src_path, Image) as raw:
         im = ImageOps.exif_transpose(raw)
         if getattr(im, "is_animated", False):
             im.seek(0)
             im = im.copy()
-        im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+        if max_side is not None:
+            im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
         rgb = _to_rgb_white_bg(im, Image)
         buf = io.BytesIO()
         rgb.save(buf, format="JPEG", quality=quality)

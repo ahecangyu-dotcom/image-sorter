@@ -49,17 +49,35 @@ async function api(path, opts = {}) {
   return data;
 }
 
-function showConfirm(msg, okText = '确认', isDanger = false) {
+function showConfirm(msg, okText = '确认', isDanger = false, paths = []) {
   return new Promise((resolve) => {
     const dlg = $('confirmDlg');
     $('confirmMsg').textContent = msg;
     const okBtn = $('confirmOk');
     okBtn.textContent = okText;
     okBtn.className = isDanger ? 'danger' : 'primary';
-    const done = (val) => { dlg.close(); resolve(val); };
-    okBtn.onclick = () => done(true);
-    $('confirmCancel').onclick = () => done(false);
-    dlg.oncancel = () => resolve(false);
+    const list = $('confirmFolders');
+    if (paths.length) {
+      const title = document.createElement('strong');
+      title.textContent = '将清理以下空文件夹（' + paths.length + ' 个）';
+      const entries = document.createElement('ul');
+      entries.tabIndex = 0;
+      for (const path of [...paths].sort()) {
+        const li = document.createElement('li');
+        li.textContent = path;
+        entries.append(li);
+      }
+      list.replaceChildren(title, entries);
+      list.hidden = false;
+    }
+    dlg.onclose = () => {
+      list.hidden = true;
+      list.replaceChildren();
+      resolve(dlg.returnValue === 'confirm');
+    };
+    dlg.returnValue = '';
+    okBtn.onclick = () => dlg.close('confirm');
+    $('confirmCancel').onclick = () => dlg.close('cancel');
     dlg.showModal();
   });
 }
@@ -1365,9 +1383,9 @@ const mergeFlow = (() => {
     }
   });
   bind('mergeClean', async () => {
-    const {remaining} = await api(url + '/empty-dirs');
+    const {remaining, paths} = await api(url + '/empty-dirs');
     cleanLabel(remaining);
-    if (!remaining || !await showConfirm(`${summary.donor_dir}\n只移除该来源下的 ${remaining} 个空文件夹，不动任何文件、来源根目录、内部目录或链接。撤销合并时将重建这些目录。`, '确认清理', true)) return;
+    if (!remaining || !paths.length || !await showConfirm(`${summary.donor_dir}\n只移除该来源下的 ${remaining} 个空文件夹，不动任何文件、来源根目录、内部目录或链接。撤销合并时将重建这些目录。`, '确认清理', true, paths)) return;
     const result = await api(url + '/cleanup-empty-dirs', {body:{}});
     cleanLabel(result.remaining);
     text('mergeCleanStatus', ` 已清理 ${result.removed} 个，剩余 ${result.remaining} 个。`);

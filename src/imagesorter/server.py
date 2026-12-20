@@ -24,6 +24,7 @@ from .fs import (
     remove_recent,
     require,
 )
+from .media import render_jpeg_variant
 from .merge import MergeJob
 from .merge_transaction import LEDGER, action, cleanup, execute
 from .scanner import ScanResult, execute_import, scan_source
@@ -518,7 +519,11 @@ class ImageSorterHandler(BaseHTTPRequestHandler):
                     else:
                         p = store.ensure_thumb(item_id) if kind == "thumb" else store.ensure_preview(item_id)
                         mime = "image/jpeg"
-                    data = p.read_bytes()
+                    if mime == "image/heic":
+                        data = render_jpeg_variant(p, max_side=None, quality=95)
+                        mime = "image/jpeg"
+                    else:
+                        data = p.read_bytes()
                 return self._send(200, data, mime)
 
             m = re.fullmatch(r"api/items/(\d+)/(classify|rename|delete|edit)", key)

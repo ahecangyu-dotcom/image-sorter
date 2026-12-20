@@ -329,3 +329,15 @@ dialog.wide-dlg { width: min(880px, 96vw); }
 .merge-choice input { margin: 0 6px 0 0; }
 .merge-choice .small { min-width: 0; }
 .merge-choice strong { color: #145745; }
+
+#confirmFolders ul {
+  max-height: min(180px, 30vh);
+  overflow-y: auto;
+  margin: 8px 0 0;
+  padding: 8px 12px 8px 30px;
+  background: #f6f9f7;
+  border: 1px solid #dce5df;
+  border-radius: 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

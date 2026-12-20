@@ -70,7 +70,7 @@
       <label class="chk"><input type="checkbox" id="optSubfolders" checked> 包含子文件夹（并自动检测第一层已有分类文件夹）</label>
       <label class="chk"><input type="checkbox" id="optHidden" checked> 忽略隐藏项与常见缓存目录（.thumbnails、.globalTrash、.gs*、__MACOSX、@eaDir 等）</label>
       <textarea id="optExtraExcludes" rows="2" placeholder="额外排除的目录或文件名（每行一个，可选）"></textarea>
-      <small class="muted">默认支持 JPEG、PNG、WebP、GIF；HEIC 需可选解码器 pillow-heif，未安装时将跳过并在报告中列出。</small>
+      <small class="muted">默认支持 JPEG、PNG、WebP、GIF；HEIC/HEIF 优先使用 pillow-heif，也可使用 PATH 中的 FFmpeg（可用 IMAGESORTER_FFMPEG 指定）。两者均不可用时跳过并报告。HEIC/HEIF 仅支持查看，不支持像素编辑。</small>
     </div>
     <div class="row end gap">
       <button type="button" id="wizBackHome">返回首页</button>
@@ -369,6 +369,7 @@
 
 <dialog id="confirmDlg">
   <p id="confirmMsg"></p>
+  <div id="confirmFolders" hidden></div>
   <div class="row end gap mt">
     <button type="button" id="confirmCancel">取消</button>
     <button type="button" class="primary" id="confirmOk">确认</button>
