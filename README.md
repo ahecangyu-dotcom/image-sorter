@@ -49,6 +49,10 @@ pip install -e ".[heif]"
 
 ## 启动方式
 
+- **下载 Release 包快速启动（Windows 推荐）**：
+  1. 从 GitHub Releases 下载最新 `ImageSorter-v0.1.0.zip` 并解压到任意目录；
+  2. 在解压目录安装依赖（需 Python ≥ 3.11）：`pip install -e .`（或 `pip install Pillow`）；
+  3. 直接双击根目录的 `启动ImageSorter.cmd`（优先使用同目录 `.venv`/`venv`，否则自动查找 PATH 中的 `python` / `py -3`），或运行 `scripts\run.bat`；支持透传命令行参数。
 - **已安装包后直接启动**：
   ```bash
   image-sorter
@@ -56,7 +60,7 @@ pip install -e ".[heif]"
   python -m imagesorter
   ```
 - **源码直接启动（需当前 Python 已安装 Pillow）**：
-  - Windows：双击或运行 `scripts\run.bat`
+  - Windows：双击根目录 `启动ImageSorter.cmd` 或运行 `scripts\run.bat`
   - macOS / Linux：运行 `./scripts/run.sh`
 - **常用参数**：
   ```bash
@@ -194,6 +198,7 @@ image-sorter/
 ├─ README.md
 ├─ LICENSE
 ├─ CHANGELOG.md
+├─ 启动ImageSorter.cmd        # Windows 便携双击启动器
 ├─ .github/workflows/test.yml
 ├─ docs/                      # 合成数据示例截图
 ├─ scripts/                   # run.bat, run.sh, make_demo_data.py
